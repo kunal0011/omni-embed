@@ -11,6 +11,7 @@ import math
 import os
 import re
 import shutil
+import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -51,6 +52,8 @@ class TrainConfig:
     precision: str = "bf16"
     chunk_size: int = 64
     virtual_batch_size: int = 1024
+    video_batch_size: int | None = None
+    log_every_steps: int = 1
     binary_weight: float = 0.0
     ste_beta_start: float = 1.0
     ste_beta_end: float = 10.0
@@ -91,6 +94,14 @@ class TrainConfig:
         if self.virtual_batch_size <= 0:
             raise ValueError(
                 f"virtual_batch_size must be positive, got {self.virtual_batch_size}."
+            )
+        if self.video_batch_size is not None and self.video_batch_size <= 0:
+            raise ValueError(
+                f"video_batch_size must be positive, got {self.video_batch_size}."
+            )
+        if self.log_every_steps <= 0:
+            raise ValueError(
+                f"log_every_steps must be positive, got {self.log_every_steps}."
             )
         if self.binary_weight < 0.0:
             raise ValueError(f"binary_weight must be non-negative, got {self.binary_weight}.")
@@ -525,6 +536,7 @@ class OmniEmbedTrainer:
         distill_anchor_fn = self._make_distill_anchor_fn()
 
         while self.global_step < self.config.max_steps:
+            step_t0 = time.perf_counter()
             try:
                 modality, media_batch, text_batch = next(batch_iter)
             except StopIteration:
@@ -558,8 +570,21 @@ class OmniEmbedTrainer:
             last_metrics = dict(step_metrics)
             modality_counts[modality] = modality_counts.get(modality, 0) + 1
 
+            if self.global_step % self.config.log_every_steps == 0 or self.global_step == 1:
+                dt = time.perf_counter() - step_t0
+                current_lr = self.scheduler.get_last_lr()[0]
+                print(
+                    f"[stage {self.config.stage}] step={self.global_step}/{self.config.max_steps} "
+                    f"mod={modality} loss={loss_val:.4f} lr={current_lr:.2e} dt={dt:.1f}s",
+                    flush=True,
+                )
+
             if self.global_step % self.config.save_every_steps == 0:
-                self.save_checkpoint(self.global_step)
+                ckpt_path = self.save_checkpoint(self.global_step)
+                print(
+                    f"[stage {self.config.stage}] saved checkpoint step={self.global_step} -> {ckpt_path}",
+                    flush=True,
+                )
 
         if self.global_step > start_step and self.global_step % self.config.save_every_steps != 0:
             self.save_checkpoint(self.global_step)
@@ -693,6 +718,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     model = _build_model_from_config(cfg).to(device)
     processor = _build_processor_from_config(cfg, model)
     batch_sizes = {mod: cfg.virtual_batch_size for mod in VALID_MODALITIES}
+    if cfg.video_batch_size is not None:
+        batch_sizes["video"] = cfg.video_batch_size
     batcher = build_streaming_dataloader(
         registry_or_path=cfg.datasets_config,
         processor=processor,

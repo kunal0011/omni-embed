@@ -247,7 +247,8 @@ def test_yaml_configs_load_valid_train_configs():
             "stage": 1,
             "precision": "bf16",
             "chunk_size": 64,
-            "virtual_batch_size": 1024,
+            "virtual_batch_size": 256,
+            "video_batch_size": 128,
         },
         "stage1_a100_80gb.yaml": {
             "stage": 1,
