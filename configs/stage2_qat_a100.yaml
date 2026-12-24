@@ -1,0 +1,26 @@
+# Stage 2 LoRA + Binary QAT + Anchor Distillation preset for A100 GPU.
+stage: 2
+max_steps: 5000
+lr: 5.0e-5
+warmup_steps: 250
+weight_decay: 0.01
+precision: bf16
+chunk_size: 64
+virtual_batch_size: 1024
+binary_weight: 0.5
+ste_beta_start: 1.0
+ste_beta_end: 10.0
+distill_weight: 0.2
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.05
+max_grad_norm: 1.0
+checkpoint_dir: checkpoints/stage2_qat_a100
+save_every_steps: 500
+# Set to "kunal0011/omni-embed-v1" to sync atomic checkpoints to Hugging Face Hub.
+hf_checkpoint_repo: null
+datasets_config: configs/datasets.yaml
+use_tiny_test_backbones: false
+embed_dim: 1024
+num_video_frames: 8
+seed: 42

@@ -1,0 +1,27 @@
+# Lightweight CPU smoke-test preset for local sanity checks.
+stage: 1
+max_steps: 4
+lr: 1.0e-3
+warmup_steps: 1
+weight_decay: 0.01
+precision: fp32
+chunk_size: 4
+virtual_batch_size: 8
+binary_weight: 0.0
+ste_beta_start: 1.0
+ste_beta_end: 10.0
+distill_weight: 0.0
+lora_r: 4
+lora_alpha: 8
+lora_dropout: 0.05
+max_grad_norm: 1.0
+checkpoint_dir: checkpoints/smoke_cpu
+save_every_steps: 2
+# Set to "kunal0011/omni-embed-v1" to sync atomic checkpoints to Hugging Face Hub.
+hf_checkpoint_repo: null
+datasets_config: configs/datasets.yaml
+use_tiny_test_backbones: true
+backbone_dim: 64
+embed_dim: 1024
+num_video_frames: 4
+seed: 42
