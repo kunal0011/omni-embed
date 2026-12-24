@@ -1,8 +1,8 @@
 # Stage 2 LoRA + Binary QAT + Anchor Distillation preset for A100 GPU.
 stage: 2
-max_steps: 5000
+max_steps: 1500
 lr: 5.0e-5
-warmup_steps: 250
+warmup_steps: 100
 weight_decay: 0.01
 precision: bf16
 chunk_size: 64

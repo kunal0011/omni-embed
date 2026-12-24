@@ -1,8 +1,8 @@
 # Stage 1 alignment preset for a single A100 40GB GPU (frozen SigLIP2 anchor).
 stage: 1
-max_steps: 20000
+max_steps: 3000
 lr: 2.0e-4
-warmup_steps: 500
+warmup_steps: 200
 weight_decay: 0.01
 precision: bf16
 chunk_size: 64
