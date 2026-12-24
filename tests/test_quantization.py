@@ -60,3 +60,33 @@ def test_int8_requires_calibration_and_preserves_cosine_ranking():
     q = quantize_embeddings(embs[:16], dim=1024, precision="int8", int8_ranges=ranges)
     assert q.dtype == np.int8 and q.shape == (16, 1024)
     assert int(q.max()) > 50 and int(q.min()) < -50
+
+
+def test_hamming_similarity_chunking_matches_unchunked():
+    rng = np.random.default_rng(123)
+    q_embs = rng.standard_normal((7, 1024)).astype(np.float32)
+    c_embs = rng.standard_normal((11, 1024)).astype(np.float32)
+    q_bits = quantize_embeddings(q_embs, dim=1024, precision="binary")
+    c_bits = quantize_embeddings(c_embs, dim=1024, precision="binary")
+
+    full = hamming_similarity(q_bits, c_bits, chunk_size=256)
+    chunked = hamming_similarity(q_bits, c_bits, chunk_size=3)
+    assert chunked.dtype == np.float32 and chunked.shape == (7, 11)
+    assert np.array_equal(chunked, full)
+
+    with pytest.raises(ValueError, match="chunk_size"):
+        hamming_similarity(q_bits, c_bits, chunk_size=0)
+
+
+def test_int8_matryoshka_slice_scales_full_dim_ranges():
+    rng = np.random.default_rng(99)
+    embs = rng.standard_normal((512, 1024)).astype(np.float32)
+    embs /= np.linalg.norm(embs, axis=-1, keepdims=True)
+    full_ranges = fit_int8_ranges(embs)
+
+    q_128 = quantize_embeddings(embs, dim=128, precision="int8", int8_ranges=full_ranges)
+    assert q_128.dtype == np.int8 and q_128.shape == (512, 128)
+    clipped_fraction = float(np.mean((q_128 == 127) | (q_128 == -127)))
+    assert clipped_fraction < 0.15
+    assert int(q_128.max()) > 50 and int(q_128.min()) < -50
+

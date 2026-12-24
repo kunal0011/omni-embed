@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -69,8 +71,14 @@ def pack_binary(embeddings: np.ndarray) -> np.ndarray:
     return np.packbits((arr > 0).astype(np.uint8), axis=-1)
 
 
-def hamming_similarity(query_bits: np.ndarray, corpus_bits: np.ndarray) -> np.ndarray:
+def hamming_similarity(
+    query_bits: np.ndarray,
+    corpus_bits: np.ndarray,
+    chunk_size: int = 256,
+) -> np.ndarray:
     """Compute pairwise Hamming similarity in [-1, 1] between packed uint8 arrays."""
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}.")
     q = np.asarray(query_bits, dtype=np.uint8)
     c = np.asarray(corpus_bits, dtype=np.uint8)
     if q.ndim != 2 or c.ndim != 2:
@@ -85,9 +93,17 @@ def hamming_similarity(query_bits: np.ndarray, corpus_bits: np.ndarray) -> np.nd
         raise ValueError("Cannot compute Hamming similarity on empty bit vectors.")
 
     n_bits = float(q.shape[1] * 8)
-    xor = np.bitwise_xor(q[:, None, :], c[None, :, :])
-    hamming = _POPCOUNT_LUT[xor].sum(axis=-1, dtype=np.float32)
-    return (1.0 - 2.0 * hamming / n_bits).astype(np.float32)
+    out = np.empty((q.shape[0], c.shape[0]), dtype=np.float32)
+    for i in range(0, q.shape[0], chunk_size):
+        q_chunk = q[i : i + chunk_size]
+        i_end = i + q_chunk.shape[0]
+        for j in range(0, c.shape[0], chunk_size):
+            c_chunk = c[j : j + chunk_size]
+            j_end = j + c_chunk.shape[0]
+            xor = np.bitwise_xor(q_chunk[:, None, :], c_chunk[None, :, :])
+            hamming = _POPCOUNT_LUT[xor].sum(axis=-1, dtype=np.float32)
+            out[i:i_end, j:j_end] = 1.0 - 2.0 * hamming / n_bits
+    return out
 
 
 def fit_int8_ranges(
@@ -144,8 +160,13 @@ def quantize_embeddings(
         raise ValueError(
             f"int8_ranges must have shape [2, D] with D >= {dim}, got {ranges.shape}."
         )
+    full_dim = ranges.shape[1]
     low = ranges[0, :dim]
     high = ranges[1, :dim]
+    if dim < full_dim:
+        scale = math.sqrt(full_dim / dim)
+        low = low * scale
+        high = high * scale
     span = np.maximum(high - low, _MIN_INT8_SPAN)
     scaled = (arr - low) / span * 254.0 - 127.0
     return np.clip(np.rint(scaled), -127, 127).astype(np.int8)
