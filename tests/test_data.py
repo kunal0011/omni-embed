@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 import pytest
+import soundfile as sf
 import torch
 import yaml
 from PIL import Image
@@ -324,3 +326,220 @@ def test_check_datasets_and_cli_report_ok_and_error(tmp_path: Path, capsys):
     parsed = json.loads(capsys.readouterr().out)
     assert parsed["train/image/ok_img"]["decoded_samples"] == 2
     assert parsed["train/image/bad_img"]["status"] == "error"
+
+
+def _make_png_bytes(color: tuple[int, int, int]) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), color=color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _make_wav_bytes(sample_rate: int = 16000) -> bytes:
+    buf = io.BytesIO()
+    t = np.linspace(0, 0.2, int(sample_rate * 0.2), dtype=np.float32)
+    sf.write(buf, np.sin(2 * np.pi * 440 * t), sample_rate, format="WAV")
+    return buf.getvalue()
+
+
+class _FakeCastableDataset:
+    def __init__(self, rows: list[dict]):
+        self._rows = rows
+        self.cast_calls: list[tuple[str, object]] = []
+
+    def cast_column(self, col: str, feature: object):
+        self.cast_calls.append((col, feature))
+        return self
+
+    def __iter__(self):
+        return iter(self._rows)
+
+
+def test_streaming_dataloader_casts_decode_false_and_skips_corrupt_raw_image_and_audio_bytes():
+    valid_png = _make_png_bytes((255, 0, 0))
+    valid_wav = _make_wav_bytes()
+
+    img_ds = _FakeCastableDataset(
+        [
+            {"image": {"bytes": b"not-valid", "path": None}, "caption": "bad img"},
+            {"image": {"bytes": valid_png, "path": None}, "caption": "good img 1"},
+            {"image": {"bytes": b"also-bad", "path": None}, "caption": "bad img 2"},
+            {"image": {"bytes": valid_png, "path": None}, "caption": "good img 2"},
+        ]
+    )
+    aud_ds = _FakeCastableDataset(
+        [
+            {"audio": {"bytes": b"not-valid", "path": None}, "caption": "bad aud"},
+            {"audio": {"bytes": valid_wav, "path": None}, "caption": "good aud 1"},
+            {"audio": {"bytes": valid_wav, "path": None}, "caption": "good aud 2"},
+        ]
+    )
+
+    def _fake_load(hf_id, name=None, split="train", streaming=True, **kwargs):
+        if hf_id == "raw/image":
+            return img_ds
+        if hf_id == "raw/audio":
+            return aud_ds
+        raise AssertionError(hf_id)
+
+    registry = {
+        "train": {
+            "image": [DatasetSpec("raw_img", "raw/image", None, "train", "image", "image", "caption")],
+            "audio": [DatasetSpec("raw_aud", "raw/audio", None, "train", "audio", "audio", "caption")],
+        }
+    }
+    proc = OmniEmbedProcessor.create_stub(image_size=8, max_length=8, sample_rate=48000)
+    with patch("datasets.load_dataset", side_effect=_fake_load):
+        batches = list(
+            build_streaming_dataloader(
+                registry_or_path=registry,
+                processor=proc,
+                batch_sizes={"image": 2, "audio": 2},
+                split="train",
+                weights={"image": 0.5, "audio": 0.5},
+                max_consecutive_errors=3,
+            )
+        )
+
+    assert len(img_ds.cast_calls) == 1
+    assert img_ds.cast_calls[0][0] == "image"
+    assert getattr(img_ds.cast_calls[0][1], "decode", None) is False
+    assert len(aud_ds.cast_calls) == 1
+    assert aud_ds.cast_calls[0][0] == "audio"
+    assert getattr(aud_ds.cast_calls[0][1], "decode", None) is False
+
+    by_mod = {mod: (media, text) for mod, media, text in batches}
+    assert set(by_mod.keys()) == {"image", "audio"}
+    assert by_mod["image"][0]["pixel_values"].shape == (2, 3, 8, 8)
+    assert by_mod["audio"][0]["input_features"].shape[0] == 2
+
+
+def test_check_datasets_decodes_media_and_captures_per_sample_errors(tmp_path: Path):
+    valid_png = _make_png_bytes((0, 128, 255))
+    cfg_path = tmp_path / "datasets.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "modality_weights": {"image": 1.0, "audio": 1.0},
+                "train": {
+                    "image": [
+                        {
+                            "name": "mixed_img",
+                            "hf_id": "mixed/img",
+                            "split": "train",
+                            "media_col": "image",
+                            "text_col": "caption",
+                        }
+                    ],
+                    "audio": [
+                        {
+                            "name": "all_bad_aud",
+                            "hf_id": "bad/aud",
+                            "split": "train",
+                            "media_col": "audio",
+                            "text_col": "caption",
+                        }
+                    ],
+                },
+                "eval": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _fake_load(hf_id, name=None, split="train", streaming=True, **kwargs):
+        if hf_id == "mixed/img":
+            return _FakeCastableDataset(
+                [
+                    {"image": {"bytes": b"not-valid", "path": None}, "caption": "corrupt"},
+                    {"image": {"bytes": valid_png, "path": None}, "caption": "valid 1"},
+                    {"image": {"bytes": valid_png, "path": None}, "caption": "valid 2"},
+                ]
+            )
+        if hf_id == "bad/aud":
+            return _FakeCastableDataset(
+                [
+                    {"audio": {"bytes": b"not-audio", "path": None}, "caption": "bad 1"},
+                    {"audio": {"bytes": None, "path": "/nonexistent/file.wav"}, "caption": "bad 2"},
+                ]
+            )
+        raise AssertionError(hf_id)
+
+    with patch("datasets.load_dataset", side_effect=_fake_load):
+        report = check_datasets(cfg_path, num_probe_samples=3)
+
+    mixed = report["train/image/mixed_img"]
+    assert mixed["status"] == "ok"
+    assert mixed["decoded_samples"] == 2
+    assert mixed["failed_samples"] == 1
+    assert len(mixed["errors"]) == 1
+
+    bad_aud = report["train/audio/all_bad_aud"]
+    assert bad_aud["status"] == "error"
+    assert bad_aud["decoded_samples"] == 0
+    assert bad_aud["failed_samples"] == 2
+    assert len(bad_aud["errors"]) == 2
+
+
+def test_load_dataset_registry_rejects_duplicate_names_and_interleaver_preserves_duplicates(
+    tmp_path: Path,
+):
+    cfg_path = tmp_path / "dup.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "train": {
+                    "image": [
+                        {
+                            "name": "same_name",
+                            "hf_id": "org/a",
+                            "split": "train",
+                            "media_col": "image",
+                            "text_col": "caption",
+                        },
+                        {
+                            "name": "same_name",
+                            "hf_id": "org/b",
+                            "split": "train",
+                            "media_col": "image",
+                            "text_col": "caption",
+                        },
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Duplicate dataset name"):
+        load_dataset_registry(cfg_path)
+
+    # Even with a programmatically built registry containing duplicate names,
+    # neither stream is dropped during interleaving.
+    def _fake_load(hf_id, name=None, split="train", streaming=True, **kwargs):
+        if hf_id == "org/a":
+            return [{"anchor": "a1", "positive": "pa1"}]
+        if hf_id == "org/b":
+            return [{"anchor": "b1", "positive": "pb1"}]
+        raise AssertionError(hf_id)
+
+    registry = {
+        "train": {
+            "text": [
+                DatasetSpec("dup", "org/a", None, "train", "text", "anchor", "positive", 1.0),
+                DatasetSpec("dup", "org/b", None, "train", "text", "anchor", "positive", 1.0),
+            ]
+        }
+    }
+    proc = OmniEmbedProcessor.create_stub(image_size=8, max_length=8)
+    with patch("datasets.load_dataset", side_effect=_fake_load):
+        batches = list(
+            build_streaming_dataloader(
+                registry_or_path=registry,
+                processor=proc,
+                batch_sizes={"text": 2},
+                split="train",
+                weights={"text": 1.0},
+            )
+        )
+    assert len(batches) == 1
+    assert batches[0][0] == "text"
+    assert batches[0][1]["input_ids"].shape == (2, 8)

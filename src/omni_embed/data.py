@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import logging
 import random
@@ -11,11 +12,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import av
 import datasets
+import numpy as np
+import soundfile as sf
 import torch
 import yaml
+from PIL import Image
 
-from omni_embed.processing_omni_embed import OmniEmbedProcessor
+from omni_embed.processing_omni_embed import (
+    OmniEmbedProcessor,
+    load_audio_waveform,
+    load_video_frames,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +107,7 @@ def load_dataset_registry(yaml_path: str | Path) -> dict[str, dict[str, list[Dat
                     f"got {type(entries).__name__}."
                 )
             specs: list[DatasetSpec] = []
+            seen_names: set[str] = set()
             for idx, entry in enumerate(entries):
                 if not isinstance(entry, Mapping):
                     raise TypeError(
@@ -114,9 +124,15 @@ def load_dataset_registry(yaml_path: str | Path) -> dict[str, dict[str, list[Dat
                     raise ValueError(
                         f"Spec modality {modality!r} does not match section {mod_name!r}."
                     )
+                name = str(entry["name"])
+                if name in seen_names:
+                    raise ValueError(
+                        f"Duplicate dataset name {name!r} in {split_name}.{mod_name}."
+                    )
+                seen_names.add(name)
                 specs.append(
                     DatasetSpec(
-                        name=str(entry["name"]),
+                        name=name,
                         hf_id=str(entry["hf_id"]),
                         subset=entry.get("subset"),
                         split=str(entry.get("split", split_name)),
@@ -297,7 +313,181 @@ def _open_hf_dataset(spec: DatasetSpec) -> Iterable[Any]:
     }
     if spec.revision is not None:
         kwargs["revision"] = spec.revision
-    return datasets.load_dataset(spec.hf_id, **kwargs)
+    ds = datasets.load_dataset(spec.hf_id, **kwargs)
+    if (
+        spec.modality in ("image", "audio")
+        and spec.media_col is not None
+        and hasattr(ds, "cast_column")
+    ):
+        feature = (
+            datasets.Image(decode=False)
+            if spec.modality == "image"
+            else datasets.Audio(decode=False)
+        )
+        try:
+            ds = ds.cast_column(spec.media_col, feature)
+        except (KeyError, TypeError, ValueError) as exc:
+            logger.debug(
+                "Could not cast column %r to decode=False for %s: %s",
+                spec.media_col,
+                spec.name,
+                exc,
+            )
+    return ds
+
+
+def _decode_audio_bytes_with_av(
+    raw_bytes: bytes,
+    target_sr: int,
+    max_seconds: float | None = 10.0,
+) -> np.ndarray:
+    max_samples = round(max_seconds * target_sr) if max_seconds is not None else None
+    container = av.open(io.BytesIO(raw_bytes))
+    try:
+        if not container.streams.audio:
+            raise ValueError("No audio stream found in audio bytes.")
+        resampler = av.AudioResampler(format="flt", layout="mono", rate=target_sr)
+        chunks: list[np.ndarray] = []
+        total_samples = 0
+        for frame in container.decode(audio=0):
+            for resampled in resampler.resample(frame):
+                data = resampled.to_ndarray().reshape(-1).astype(np.float32, copy=False)
+                chunks.append(data)
+                total_samples += data.shape[0]
+            if max_samples is not None and total_samples >= max_samples:
+                break
+        if max_samples is None or total_samples < max_samples:
+            for resampled in resampler.resample(None):
+                data = resampled.to_ndarray().reshape(-1).astype(np.float32, copy=False)
+                chunks.append(data)
+                total_samples += data.shape[0]
+    finally:
+        container.close()
+
+    if not chunks:
+        raise ValueError("Empty audio waveform.")
+    mono = np.concatenate(chunks, axis=0)
+    if max_samples is not None and mono.shape[0] > max_samples:
+        mono = mono[:max_samples]
+    if mono.size == 0:
+        raise ValueError("Empty audio waveform.")
+    return np.ascontiguousarray(mono, dtype=np.float32)
+
+
+def _decode_audio_bytes(
+    raw_bytes: bytes,
+    target_sr: int,
+    max_seconds: float = 10.0,
+) -> np.ndarray:
+    try:
+        data, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32", always_2d=True)
+        mono = data.mean(axis=1)
+        if mono.size == 0:
+            raise ValueError("Empty audio waveform.")
+        return load_audio_waveform(
+            {"array": mono, "sampling_rate": int(sr)},
+            target_sr=target_sr,
+            max_seconds=max_seconds,
+        )
+    except sf.LibsndfileError:
+        return _decode_audio_bytes_with_av(raw_bytes, target_sr=target_sr, max_seconds=max_seconds)
+
+
+def _decode_raw_media(
+    media: Any,
+    modality: str,
+    *,
+    num_frames: int = 1,
+    target_sr: int = 48000,
+    max_audio_seconds: float = 10.0,
+) -> Any:
+    """Decode raw ``bytes``/``path``/HF dicts eagerly so errors occur inside ``decode_fn``."""
+    if modality == "image":
+        if isinstance(media, Mapping) and ("bytes" in media or "path" in media):
+            raw_bytes = media.get("bytes")
+            raw_path = media.get("path")
+            if raw_bytes is not None:
+                with Image.open(io.BytesIO(bytes(raw_bytes))) as img:
+                    return img.convert("RGB")
+            if raw_path is not None:
+                with Image.open(raw_path) as img:
+                    return img.convert("RGB")
+            raise ValueError("Image dict has neither 'bytes' nor 'path'.")
+        if isinstance(media, (bytes, bytearray)):
+            with Image.open(io.BytesIO(bytes(media))) as img:
+                return img.convert("RGB")
+        if isinstance(media, (str, Path)):
+            with Image.open(media) as img:
+                return img.convert("RGB")
+        return media
+
+    if modality == "audio":
+        if isinstance(media, Mapping) and "array" not in media and (
+            "bytes" in media or "path" in media
+        ):
+            raw_bytes = media.get("bytes")
+            raw_path = media.get("path")
+            if raw_bytes is not None:
+                return _decode_audio_bytes(
+                    bytes(raw_bytes),
+                    target_sr=target_sr,
+                    max_seconds=max_audio_seconds,
+                )
+            if raw_path is not None:
+                wav = load_audio_waveform(
+                    raw_path,
+                    target_sr=target_sr,
+                    max_seconds=max_audio_seconds,
+                )
+                if wav.size == 0:
+                    raise ValueError("Empty audio waveform.")
+                return wav
+            raise ValueError("Audio dict has neither 'bytes', 'path', nor 'array'.")
+        if isinstance(media, (bytes, bytearray)):
+            return _decode_audio_bytes(
+                bytes(media),
+                target_sr=target_sr,
+                max_seconds=max_audio_seconds,
+            )
+        wav = load_audio_waveform(
+            dict(media) if isinstance(media, Mapping) else media,
+            target_sr=target_sr,
+            max_seconds=max_audio_seconds,
+        )
+        if wav.size == 0:
+            raise ValueError("Empty audio waveform.")
+        return wav
+
+    if modality == "video":
+        if isinstance(media, Mapping) and ("bytes" in media or "path" in media):
+            raw_bytes = media.get("bytes")
+            raw_path = media.get("path")
+            if raw_bytes is not None:
+                container = av.open(io.BytesIO(bytes(raw_bytes)))
+                try:
+                    if not container.streams.video:
+                        raise ValueError("No video stream found in video bytes.")
+                    frames = [
+                        frame.to_image().convert("RGB")
+                        for idx, frame in enumerate(container.decode(video=0))
+                        if idx < num_frames
+                    ]
+                finally:
+                    container.close()
+                if not frames:
+                    raise ValueError("Video bytes contain no decodable frames.")
+                return frames
+            if raw_path is not None:
+                frames, _ = load_video_frames(raw_path, num_frames=num_frames)
+                return frames
+            raise ValueError("Video dict has neither 'bytes' nor 'path'.")
+        frames, _ = load_video_frames(media, num_frames=num_frames)
+        return frames
+
+    if modality == "text":
+        return media
+
+    raise ValueError(f"Unsupported modality {modality!r}.")
 
 
 def _decode_media_item(
@@ -307,14 +497,21 @@ def _decode_media_item(
     num_frames: int,
 ) -> tuple[dict[str, torch.Tensor], str]:
     media, text = normalize_sample(item, spec)
+    decoded_media = _decode_raw_media(
+        media,
+        spec.modality,
+        num_frames=num_frames,
+        target_sr=processor.audio_sample_rate,
+        max_audio_seconds=processor.max_audio_seconds,
+    )
     if spec.modality == "image":
-        media_tensors = processor(images=[media], return_tensors="pt")
+        media_tensors = processor(images=[decoded_media], return_tensors="pt")
     elif spec.modality == "video":
-        media_tensors = processor(videos=[media], num_frames=num_frames, return_tensors="pt")
+        media_tensors = processor(videos=[decoded_media], num_frames=num_frames, return_tensors="pt")
     elif spec.modality == "audio":
-        media_tensors = processor(audios=[media], return_tensors="pt")
+        media_tensors = processor(audios=[decoded_media], return_tensors="pt")
     elif spec.modality == "text":
-        media_tensors = processor(text=[media], return_tensors="pt")
+        media_tensors = processor(text=[decoded_media], return_tensors="pt")
     else:
         raise ValueError(f"Unsupported modality {spec.modality!r}.")
     return media_tensors, text
@@ -383,10 +580,12 @@ def _open_modality_iterator(
     if len(opened_streams) == 1:
         return opened_streams[0][1]
 
+    stream_map = {f"{idx}:{s.name}": it for idx, (s, it) in enumerate(opened_streams)}
+    weight_map = {f"{idx}:{s.name}": s.weight for idx, (s, _) in enumerate(opened_streams)}
     interleaver = RoundRobinModalityBatcher(
-        modality_iterators={s.name: it for s, it in opened_streams},
-        weights={s.name: s.weight for s, _ in opened_streams},
-        batch_sizes={s.name: 1 for s, _ in opened_streams},
+        modality_iterators=stream_map,
+        weights=weight_map,
+        batch_sizes={key: 1 for key in stream_map},
         seed=seed,
     )
     return (batch[0] for _, batch in interleaver)
@@ -471,7 +670,9 @@ def check_datasets(
                     "split": spec.split,
                     "modality": modality,
                     "decoded_samples": 0,
+                    "failed_samples": 0,
                     "sample_keys": [],
+                    "errors": [],
                 }
                 if not spec.enabled:
                     entry["status"] = "skipped"
@@ -481,19 +682,32 @@ def check_datasets(
                 try:
                     ds = _open_hf_dataset(spec)
                     decoded = 0
+                    failed = 0
                     sample_keys: list[str] = []
+                    sample_errors: list[str] = []
                     for row in ds:
                         if not sample_keys and isinstance(row, Mapping):
                             sample_keys = sorted(str(k) for k in row)
-                        normalize_sample(row, spec)
-                        decoded += 1
-                        if decoded >= num_probe_samples:
+                        try:
+                            media, _ = normalize_sample(row, spec)
+                            _decode_raw_media(media, spec.modality, num_frames=1)
+                            decoded += 1
+                        except Exception as exc:  # noqa: BLE001 — capture per-sample decode failure and continue probing
+                            failed += 1
+                            sample_errors.append(f"{type(exc).__name__}: {exc}")
+                        if decoded + failed >= num_probe_samples:
                             break
                     entry["sample_keys"] = sample_keys
                     entry["decoded_samples"] = decoded
+                    entry["failed_samples"] = failed
+                    entry["errors"] = sample_errors
                     if decoded == 0:
                         entry["status"] = "error"
-                        entry["error"] = "Dataset stream yielded 0 valid samples."
+                        entry["error"] = (
+                            sample_errors[0]
+                            if sample_errors
+                            else "Dataset stream yielded 0 valid samples."
+                        )
                     else:
                         entry["status"] = "ok"
                 except Exception as exc:  # noqa: BLE001 — report any streaming/decode error in preflight
@@ -539,7 +753,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         for key, info in report.items():
             status = info["status"].upper()
             extra = (
-                f"decoded={info['decoded_samples']}"
+                f"decoded={info['decoded_samples']} failed={info.get('failed_samples', 0)}"
                 if info["status"] == "ok"
                 else info.get("error", "")
             )
