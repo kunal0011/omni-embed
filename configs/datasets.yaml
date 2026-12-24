@@ -32,19 +32,10 @@ train:
   video:
     - name: msrvtt_train
       hf_id: friedrichor/MSR-VTT
-      subset: null
+      subset: train_9k
       split: train
       media_col: video
       text_col: caption
-      weight: 1.0
-      streaming: true
-    - name: sharegpt4video
-      # Drop-in fallback candidate if MSR-VTT is unavailable or for extra scale.
-      hf_id: Lin-Chen/ShareGPT4Video
-      subset: null
-      split: train
-      media_col: video_path
-      text_col: captions
       weight: 1.0
       streaming: true
 
@@ -60,18 +51,10 @@ train:
     - name: clotho_train
       hf_id: CLAPv2/Clotho
       subset: null
-      split: development
-      media_col: audio
-      text_col: caption
-      weight: 1.0
-      streaming: true
-    - name: wavcaps_train
-      hf_id: cvssp/WavCaps
-      subset: null
       split: train
       media_col: audio
       text_col: caption
-      weight: 1.5
+      weight: 1.0
       streaming: true
 
   text:
@@ -98,7 +81,7 @@ eval:
   video:
     - name: msrvtt_test
       hf_id: friedrichor/MSR-VTT
-      subset: null
+      subset: test_1k
       split: test
       media_col: video
       text_col: caption
@@ -117,7 +100,7 @@ eval:
     - name: clotho_eval
       hf_id: CLAPv2/Clotho
       subset: null
-      split: evaluation
+      split: test
       media_col: audio
       text_col: caption
       weight: 1.0
