@@ -42,14 +42,15 @@ class SigLIPLoss(nn.Module):
 
     def forward(self, u: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
         _validate_pair_embeddings(u, v)
-        u_f = u.float()
-        v_f = v.float()
-        scale = self.logit_scale.float().exp().clamp(max=100.0)
-        bias = self.logit_bias.float()
-        logits = (u_f @ v_f.T) * scale + bias
-        batch_size = u_f.shape[0]
-        targets = 2.0 * torch.eye(batch_size, device=logits.device, dtype=logits.dtype) - 1.0
-        return -F.logsigmoid(targets * logits).sum() / batch_size
+        with torch.amp.autocast(device_type=u.device.type, enabled=False):
+            u_f = u.float()
+            v_f = v.float()
+            scale = self.logit_scale.float().exp().clamp(max=100.0)
+            bias = self.logit_bias.float()
+            logits = (u_f @ v_f.T) * scale + bias
+            batch_size = u_f.shape[0]
+            targets = 2.0 * torch.eye(batch_size, device=logits.device, dtype=logits.dtype) - 1.0
+            return -F.logsigmoid(targets * logits).sum() / batch_size
 
 
 class MatryoshkaBinarySigLIPLoss(nn.Module):
@@ -80,20 +81,21 @@ class MatryoshkaBinarySigLIPLoss(nn.Module):
 
     def forward(self, u: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
         _validate_pair_embeddings(u, v)
-        u_f = u.float()
-        v_f = v.float()
-        total: torch.Tensor | None = None
-        for dim in self.matryoshka_dims:
-            u_d = truncate_and_normalize(u_f, dim=dim, allowed_dims=self.matryoshka_dims)
-            v_d = truncate_and_normalize(v_f, dim=dim, allowed_dims=self.matryoshka_dims)
-            term = self.siglip(u_d, v_d)
-            if self.binary_weight > 0.0:
-                u_bin = F.normalize(BinaryQuantizerSTE.apply(u_d, self.ste_beta), p=2, dim=-1)
-                v_bin = F.normalize(BinaryQuantizerSTE.apply(v_d, self.ste_beta), p=2, dim=-1)
-                term = term + self.binary_weight * self.siglip(u_bin, v_bin)
-            total = term if total is None else total + term
-        assert total is not None
-        return total
+        with torch.amp.autocast(device_type=u.device.type, enabled=False):
+            u_f = u.float()
+            v_f = v.float()
+            total: torch.Tensor | None = None
+            for dim in self.matryoshka_dims:
+                u_d = truncate_and_normalize(u_f, dim=dim, allowed_dims=self.matryoshka_dims)
+                v_d = truncate_and_normalize(v_f, dim=dim, allowed_dims=self.matryoshka_dims)
+                term = self.siglip(u_d, v_d)
+                if self.binary_weight > 0.0:
+                    u_bin = F.normalize(BinaryQuantizerSTE.apply(u_d, self.ste_beta), p=2, dim=-1)
+                    v_bin = F.normalize(BinaryQuantizerSTE.apply(v_d, self.ste_beta), p=2, dim=-1)
+                    term = term + self.binary_weight * self.siglip(u_bin, v_bin)
+                total = term if total is None else total + term
+            assert total is not None
+            return total
 
 
 class AnchorDistillationLoss(nn.Module):
@@ -107,5 +109,6 @@ class AnchorDistillationLoss(nn.Module):
 
     def forward(self, z_student: torch.Tensor, z_teacher: torch.Tensor) -> torch.Tensor:
         _validate_pair_embeddings(z_student, z_teacher)
-        cos_sim = F.cosine_similarity(z_student.float(), z_teacher.detach().float(), dim=-1)
-        return self.weight * (1.0 - cos_sim).mean()
+        with torch.amp.autocast(device_type=z_student.device.type, enabled=False):
+            cos_sim = F.cosine_similarity(z_student.float(), z_teacher.detach().float(), dim=-1)
+            return self.weight * (1.0 - cos_sim).mean()

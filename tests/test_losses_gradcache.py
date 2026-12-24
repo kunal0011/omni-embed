@@ -325,6 +325,38 @@ def test_gradcache_handles_frozen_encoder_and_metadata_keys():
     assert loss_fn.logit_bias.grad is not None
 
 
+def test_losses_execute_in_fp32_under_bf16_autocast():
+    torch.manual_seed(123)
+    # High logit scale (100.0) amplifies any bf16 matmul rounding error dramatically.
+    siglip = SigLIPLoss(init_logit_scale=math.log(100.0), init_logit_bias=-10.0)
+    mrl_loss = MatryoshkaBinarySigLIPLoss(
+        matryoshka_dims=(128, 256, 512, 1024),
+        binary_weight=0.5,
+        init_logit_scale=math.log(100.0),
+        init_logit_bias=-10.0,
+    )
+    distill = AnchorDistillationLoss(weight=0.2)
+
+    u = F.normalize(torch.randn(16, 1024, dtype=torch.float32), dim=-1)
+    v = F.normalize(torch.randn(16, 1024, dtype=torch.float32), dim=-1)
+
+    ref_siglip = siglip(u, v)
+    ref_mrl = mrl_loss(u, v)
+    ref_distill = distill(u, v)
+
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        ac_siglip = siglip(u, v)
+        ac_mrl = mrl_loss(u, v)
+        ac_distill = distill(u, v)
+
+    assert ac_siglip.dtype == torch.float32
+    assert ac_mrl.dtype == torch.float32
+    assert ac_distill.dtype == torch.float32
+    assert torch.allclose(ac_siglip, ref_siglip, atol=1e-6)
+    assert torch.allclose(ac_mrl, ref_mrl, atol=1e-6)
+    assert torch.allclose(ac_distill, ref_distill, atol=1e-6)
+
+
 def test_gradcache_validates_inputs():
     with pytest.raises(ValueError):
         GradCacheStep(loss_fn=SigLIPLoss(), chunk_size=0)
