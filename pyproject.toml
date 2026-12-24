@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "omni-embed"
+version = "0.1.0"
+description = "Four-modality (text, image, video, audio) 1024-dim Matryoshka embedding model with binary and int8 quantization."
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "torch",
+    "transformers",
+    "datasets",
+    "peft",
+    "safetensors",
+    "sentence-transformers",
+    "onnx",
+    "onnxruntime",
+    "av",
+    "soundfile",
+    "pillow",
+    "pyyaml",
+    "huggingface-hub",
+    "numpy",
+    "scipy",
+    "tqdm",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "ruff",
+]
+
+[project.scripts]
+omni-embed-check-data = "omni_embed.data:main"
+omni-embed-train = "omni_embed.trainer:main"
+omni-embed-eval = "omni_embed.evaluation:main"
+omni-embed-publish = "omni_embed.export_and_publish:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
