@@ -1,0 +1,124 @@
+# Pluggable streaming dataset registry for OmniEmbed (text, image, video, audio).
+# Run `omni-embed-check-data --config configs/datasets.yaml` before training to
+# verify streaming access and decoding for every enabled candidate.
+#
+# Modalities are sampled in weighted round-robin batches per GradCache step.
+
+modality_weights:
+  video: 0.30
+  audio: 0.30
+  image: 0.25
+  text: 0.15
+
+train:
+  image:
+    - name: coco_caption_2017
+      hf_id: lmms-lab/COCO-Caption2017
+      subset: null
+      split: val
+      media_col: image
+      text_col: answer
+      weight: 1.0
+      streaming: true
+    - name: cc3m_wds
+      hf_id: pixparse/cc3m-wds
+      subset: null
+      split: train
+      media_col: jpg
+      text_col: txt
+      weight: 2.0
+      streaming: true
+
+  video:
+    - name: msrvtt_train
+      hf_id: friedrichor/MSR-VTT
+      subset: null
+      split: train
+      media_col: video
+      text_col: caption
+      weight: 1.0
+      streaming: true
+    - name: sharegpt4video
+      # Drop-in fallback candidate if MSR-VTT is unavailable or for extra scale.
+      hf_id: Lin-Chen/ShareGPT4Video
+      subset: null
+      split: train
+      media_col: video_path
+      text_col: captions
+      weight: 1.0
+      streaming: true
+
+  audio:
+    - name: audiocaps_train
+      hf_id: OpenSound/AudioCaps
+      subset: null
+      split: train
+      media_col: audio
+      text_col: caption
+      weight: 1.5
+      streaming: true
+    - name: clotho_train
+      hf_id: CLAPv2/Clotho
+      subset: null
+      split: development
+      media_col: audio
+      text_col: caption
+      weight: 1.0
+      streaming: true
+    - name: wavcaps_train
+      hf_id: cvssp/WavCaps
+      subset: null
+      split: train
+      media_col: audio
+      text_col: caption
+      weight: 1.5
+      streaming: true
+
+  text:
+    - name: all_nli_pair
+      hf_id: sentence-transformers/all-nli
+      subset: pair
+      split: train
+      media_col: anchor
+      text_col: positive
+      weight: 1.0
+      streaming: true
+
+eval:
+  image:
+    - name: flickr30k_test
+      hf_id: lmms-lab/flickr30k
+      subset: null
+      split: test
+      media_col: image
+      text_col: caption
+      weight: 1.0
+      streaming: true
+
+  video:
+    - name: msrvtt_test
+      hf_id: friedrichor/MSR-VTT
+      subset: null
+      split: test
+      media_col: video
+      text_col: caption
+      weight: 1.0
+      streaming: true
+
+  audio:
+    - name: audiocaps_test
+      hf_id: OpenSound/AudioCaps
+      subset: null
+      split: test
+      media_col: audio
+      text_col: caption
+      weight: 1.0
+      streaming: true
+    - name: clotho_eval
+      hf_id: CLAPv2/Clotho
+      subset: null
+      split: evaluation
+      media_col: audio
+      text_col: caption
+      weight: 1.0
+      streaming: true
