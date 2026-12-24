@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import tempfile
 import time
 from collections.abc import Sequence
@@ -27,6 +28,7 @@ MIN_BINARY_1024_RETENTION = 0.85
 MIN_BINARY_RESCORE_RETENTION = 0.95
 MIN_MATRYOSHKA_256_RETENTION = 0.90
 _BOUNDARY_EPS = 1e-9
+_MIN_INT8_SPAN = 1e-6
 _NORM_EPS = 1e-12
 
 
@@ -34,6 +36,28 @@ def _l2_normalize_np(arr: np.ndarray) -> np.ndarray:
     x = np.asarray(arr, dtype=np.float32)
     norms = np.linalg.norm(x, axis=-1, keepdims=True)
     return x / np.maximum(norms, _NORM_EPS)
+
+
+def _dequantize_int8(
+    quantized: np.ndarray,
+    int8_ranges: np.ndarray,
+    dim: int,
+) -> np.ndarray:
+    """Invert affine int8 quantization using calibrated per-dimension ranges."""
+    ranges = np.asarray(int8_ranges, dtype=np.float32)
+    if ranges.ndim != 2 or ranges.shape[0] != 2 or ranges.shape[1] < dim:
+        raise ValueError(
+            f"int8_ranges must have shape [2, D] with D >= {dim}, got {ranges.shape}."
+        )
+    full_dim = ranges.shape[1]
+    low = ranges[0, :dim]
+    high = ranges[1, :dim]
+    if dim < full_dim:
+        scale = math.sqrt(full_dim / dim)
+        low = low * scale
+        high = high * scale
+    span = np.maximum(high - low, _MIN_INT8_SPAN)
+    return (quantized.astype(np.float32) + 127.0) / 254.0 * span + low
 
 
 def compute_retrieval_metrics(
@@ -155,8 +179,8 @@ def evaluate_matryoshka_matrix(
             int8_ranges=int8_ranges,
             allowed_dims=allowed_dims,
         )
-        q_i8_norm = _l2_normalize_np(q_i8.astype(np.float32))
-        c_i8_norm = _l2_normalize_np(c_i8.astype(np.float32))
+        q_i8_norm = _l2_normalize_np(_dequantize_int8(q_i8, int8_ranges, dim))
+        c_i8_norm = _l2_normalize_np(_dequantize_int8(c_i8, int8_ranges, dim))
         results[f"{dim}_int8"] = compute_retrieval_metrics(q_i8_norm @ c_i8_norm.T, ks=ks)
 
         q_b = quantize_embeddings(q_arr, dim=dim, precision="binary", allowed_dims=allowed_dims)
@@ -189,7 +213,10 @@ def calibrate_model_int8(
             f"Expected calibration embeddings ending in dim {model.config.embed_dim}, "
             f"got shape {arr.shape}."
         )
-    ranges = fit_int8_ranges(arr, low_pct=low_pct, high_pct=high_pct)
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("Calibration embeddings must be finite (no NaN or Inf values).")
+    arr_norm = _l2_normalize_np(arr)
+    ranges = fit_int8_ranges(arr_norm, low_pct=low_pct, high_pct=high_pct)
     model.config.int8_ranges = ranges.tolist()
     return ranges
 
@@ -552,6 +579,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             if args.calibration_samples > 0 and calib_pool.shape[0] > args.calibration_samples:
                 calib_pool = calib_pool[: args.calibration_samples]
+
+            npz_has_nan = not (
+                np.all(np.isfinite(q))
+                and np.all(np.isfinite(c))
+                and np.all(np.isfinite(calib_pool))
+            )
+            report["has_nan"] = bool(report["has_nan"] or npz_has_nan)
 
             if args.calibrate_int8:
                 ranges = calibrate_model_int8(model, calib_pool)

@@ -302,3 +302,109 @@ def test_cli_checkpoint_calibrate_and_release_gate_exit_codes(tmp_path):
     assert fail_report["release_gates"]["passed"] is False
     assert any("anchor drift" in r.lower() for r in fail_report["release_gates"]["reasons"])
 
+
+def test_evaluate_matryoshka_matrix_dequantizes_anisotropic_int8():
+    rng = np.random.default_rng(2026)
+    # Strongly mean-shifted/anisotropic per-dimension offsets so raw int8 cosine collapses.
+    mean_shift = rng.uniform(-0.08, 0.08, size=(1, 1024)).astype(np.float32)
+    q = mean_shift + 0.015 * rng.standard_normal((64, 1024)).astype(np.float32)
+    q /= np.linalg.norm(q, axis=-1, keepdims=True)
+    c = q + 0.002 * rng.standard_normal((64, 1024)).astype(np.float32)
+    c /= np.linalg.norm(c, axis=-1, keepdims=True)
+
+    ranges = fit_int8_ranges(np.vstack([q, c]))
+    matrix = evaluate_matryoshka_matrix(q, c, int8_ranges=ranges)
+    assert matrix["1024_int8"]["R@1"] >= 0.90
+    assert matrix["512_int8"]["R@1"] >= 0.90
+    assert matrix["256_int8"]["R@1"] >= 0.90
+    assert matrix["128_int8"]["R@1"] >= 0.90
+
+
+def test_calibrate_model_int8_normalizes_and_rejects_non_finite():
+    model = _make_tiny_model()
+    rng = np.random.default_rng(11)
+    unit = rng.standard_normal((64, 1024)).astype(np.float32)
+    unit /= np.linalg.norm(unit, axis=-1, keepdims=True)
+
+    # Unnormalized input (10x scale) should yield identical ranges to unit-normalized input.
+    scaled = unit * 10.0
+    ranges_from_scaled = calibrate_model_int8(model, scaled)
+    expected_ranges = fit_int8_ranges(unit)
+    assert np.allclose(ranges_from_scaled, expected_ranges, atol=1e-6)
+
+    bad_nan = unit.copy()
+    bad_nan[0, 0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        calibrate_model_int8(model, bad_nan)
+
+    bad_inf = unit.copy()
+    bad_inf[1, 3] = np.inf
+    with pytest.raises(ValueError, match="finite"):
+        calibrate_model_int8(model, bad_inf)
+
+
+def test_cli_detects_non_finite_embeddings_in_npz(tmp_path):
+    model = _make_tiny_model()
+    ckpt_dir = tmp_path / "ckpt_nan"
+    model.save_pretrained(ckpt_dir)
+
+    rng = np.random.default_rng(5)
+    q = rng.standard_normal((16, 1024)).astype(np.float32)
+    q /= np.linalg.norm(q, axis=-1, keepdims=True)
+    c = q + 0.01 * rng.standard_normal((16, 1024)).astype(np.float32)
+    c /= np.linalg.norm(c, axis=-1, keepdims=True)
+
+    # Inject NaN into calibration_f32 only (q and c are finite).
+    calib_nan = np.vstack([q, c]).copy()
+    calib_nan[0, 0] = np.nan
+    npz_path = tmp_path / "nan_calib.npz"
+    np.savez(npz_path, queries_f32=q, corpus_f32=c, calibration_f32=calib_nan)
+
+    out_path = tmp_path / "nan_report.json"
+    code = main(
+        [
+            "--model-dir",
+            str(ckpt_dir),
+            "--embeddings-npz",
+            str(npz_path),
+            "--base-image-text-r1",
+            "1.0",
+            "--device",
+            "cpu",
+            "--output",
+            str(out_path),
+        ]
+    )
+    assert code == 1
+    report = json.loads(out_path.read_text(encoding="utf-8"))
+    assert report["has_nan"] is True
+    assert report["release_gates"]["passed"] is False
+    assert any("nan" in r.lower() for r in report["release_gates"]["reasons"])
+
+    # Also verify non-finite query embedding triggers has_nan=True.
+    q_nan = q.copy()
+    q_nan[0, 5] = np.inf
+    npz_q_path = tmp_path / "inf_q.npz"
+    np.savez(npz_q_path, queries_f32=q_nan, corpus_f32=c)
+    out_q_path = tmp_path / "inf_q_report.json"
+    code_q = main(
+        [
+            "--model-dir",
+            str(ckpt_dir),
+            "--embeddings-npz",
+            str(npz_q_path),
+            "--base-image-text-r1",
+            "1.0",
+            "--device",
+            "cpu",
+            "--output",
+            str(out_q_path),
+        ]
+    )
+    assert code_q == 1
+    report_q = json.loads(out_q_path.read_text(encoding="utf-8"))
+    assert report_q["has_nan"] is True
+    assert report_q["release_gates"]["passed"] is False
+    assert any("nan" in r.lower() for r in report_q["release_gates"]["reasons"])
+
+
