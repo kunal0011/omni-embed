@@ -13,6 +13,7 @@ from torch import nn
 from transformers import (
     ClapAudioConfig,
     ClapAudioModel,
+    ClapModel,
     PreTrainedModel,
     SiglipConfig,
     SiglipModel,
@@ -206,7 +207,8 @@ class OmniEmbedModel(PreTrainedModel):
             siglip = SiglipModel.from_pretrained(config.vision_text_backbone)
             self.text_encoder = siglip.text_model
             self.vision_encoder = siglip.vision_model
-            self.audio_encoder = ClapAudioModel.from_pretrained(config.audio_backbone)
+            clap = ClapModel.from_pretrained(config.audio_backbone)
+            self.audio_encoder = clap.audio_model
             # Persist sub-backbone architectures so reloaded checkpoints do not re-download.
             config.text_config = self.text_encoder.config.to_dict()
             config.vision_config = self.vision_encoder.config.to_dict()

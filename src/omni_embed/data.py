@@ -316,24 +316,27 @@ def _open_hf_dataset(spec: DatasetSpec) -> Iterable[Any]:
         kwargs["revision"] = spec.revision
     ds = datasets.load_dataset(spec.hf_id, **kwargs)
     if (
-        spec.modality in ("image", "audio")
+        spec.modality in ("image", "audio", "video")
         and spec.media_col is not None
         and hasattr(ds, "cast_column")
     ):
-        feature = (
-            datasets.Image(decode=False)
-            if spec.modality == "image"
-            else datasets.Audio(decode=False)
-        )
-        try:
-            ds = ds.cast_column(spec.media_col, feature)
-        except (KeyError, TypeError, ValueError) as exc:
-            logger.debug(
-                "Could not cast column %r to decode=False for %s: %s",
-                spec.media_col,
-                spec.name,
-                exc,
-            )
+        feature: Any | None = None
+        if spec.modality == "image":
+            feature = datasets.Image(decode=False)
+        elif spec.modality == "audio":
+            feature = datasets.Audio(decode=False)
+        elif spec.modality == "video" and hasattr(datasets, "Video"):
+            feature = datasets.Video(decode=False)
+        if feature is not None:
+            try:
+                ds = ds.cast_column(spec.media_col, feature)
+            except (KeyError, TypeError, ValueError) as exc:
+                logger.debug(
+                    "Could not cast column %r to decode=False for %s: %s",
+                    spec.media_col,
+                    spec.name,
+                    exc,
+                )
     return ds
 
 

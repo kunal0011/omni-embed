@@ -30,12 +30,20 @@ train:
       streaming: true
 
   video:
-    - name: msrvtt_train
-      hf_id: friedrichor/MSR-VTT
-      subset: train_9k
+    - name: webvid_part_0
+      hf_id: jxie/webvid_10m_part_0
+      subset: null
       split: train
       media_col: video
-      text_col: caption
+      text_col: text
+      weight: 1.0
+      streaming: true
+    - name: webvid_part_1
+      hf_id: jxie/webvid_10m_part_1
+      subset: null
+      split: train
+      media_col: video
+      text_col: text
       weight: 1.0
       streaming: true
 
@@ -53,7 +61,7 @@ train:
       subset: null
       split: train
       media_col: audio
-      text_col: caption
+      text_col: text
       weight: 1.0
       streaming: true
 
@@ -80,8 +88,8 @@ eval:
 
   video:
     - name: msrvtt_test
-      hf_id: friedrichor/MSR-VTT
-      subset: test_1k
+      hf_id: mteb/MSR-VTT
+      subset: null
       split: test
       media_col: video
       text_col: caption
@@ -102,6 +110,6 @@ eval:
       subset: null
       split: test
       media_col: audio
-      text_col: caption
+      text_col: text
       weight: 1.0
       streaming: true
