@@ -450,6 +450,7 @@ class OmniEmbedTrainer:
         *,
         merge_lora: bool = True,
         in_place: bool = False,
+        processor: Any | None = None,
     ) -> Path:
         """Atomically export a clean HuggingFace ``save_pretrained`` model directory."""
         target_dir = (
@@ -477,6 +478,8 @@ class OmniEmbedTrainer:
             model_to_save = self.model
 
         model_to_save.save_pretrained(str(tmp_dir))
+        if processor is not None:
+            processor.save_pretrained(str(tmp_dir))
         _atomic_replace_dir(tmp_dir, target_dir)
         return target_dir
 
@@ -706,7 +709,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     metrics = trainer.train()
     if metrics["global_step"] > 0:
-        trainer.save_final_model(merge_lora=(cfg.stage == 2), in_place=True)
+        trainer.save_final_model(
+            merge_lora=(cfg.stage == 2),
+            in_place=True,
+            processor=processor,
+        )
     print(json.dumps(metrics, indent=2))
     return 0
 

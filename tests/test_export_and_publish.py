@@ -306,3 +306,188 @@ def test_colab_notebooks_are_valid_nbformat4(nb_name: str, expected_markers: lis
     assert "drive.mount" in joined
     for marker in expected_markers:
         assert marker in joined, f"Expected {marker!r} in {nb_name}"
+
+
+def test_sentence_transformer_loads_packaged_dir_and_encodes(tmp_path: Path):
+    from sentence_transformers import SentenceTransformer
+
+    model = _tiny_model()
+    processor = OmniEmbedProcessor.create_stub(image_size=32, max_length=16, sample_rate=48000)
+    pkg = package_for_hub(
+        model=model,
+        output_dir=tmp_path / "st_hub_pkg",
+        benchmark_report=_passing_report(),
+        dataset_revisions={"image": "lmms-lab/COCO-Caption2017@main"},
+        repo_id="kunal0011/omni-embed-v1",
+        processor=processor,
+        export_onnx=False,
+    )
+    assert (pkg / "omni_embed_processor_config.json").exists()
+
+    st_model = SentenceTransformer(str(pkg), trust_remote_code=True)
+    emb = st_model.encode(["hello world"])
+    assert emb.shape == (1, 1024)
+    assert np.all(np.isfinite(emb))
+
+
+def test_publish_to_hub_requires_report_and_baseline_unless_forced(tmp_path: Path):
+    pkg_dir = tmp_path / "pkg"
+    pkg_dir.mkdir()
+    (pkg_dir / "README.md").write_text("# test\n", encoding="utf-8")
+
+    with patch("omni_embed.export_and_publish.HfApi") as mock_api_cls:
+        api = MagicMock()
+        mock_api_cls.return_value = api
+
+        with pytest.raises(RuntimeError, match="required"):
+            publish_to_hub(
+                package_dir=pkg_dir,
+                repo_id="kunal0011/omni-embed-v1",
+                benchmark_report=None,
+                base_image_text_r1=0.81,
+                force_publish=False,
+            )
+        with pytest.raises(RuntimeError, match="required"):
+            publish_to_hub(
+                package_dir=pkg_dir,
+                repo_id="kunal0011/omni-embed-v1",
+                benchmark_report=_passing_report(),
+                base_image_text_r1=None,
+                force_publish=False,
+            )
+        api.upload_folder.assert_not_called()
+
+        url = publish_to_hub(
+            package_dir=pkg_dir,
+            repo_id="kunal0011/omni-embed-v1",
+            benchmark_report=None,
+            base_image_text_r1=None,
+            force_publish=True,
+        )
+        assert url == "https://huggingface.co/kunal0011/omni-embed-v1"
+        api.upload_folder.assert_called_once()
+
+
+def test_publish_cli_missing_report_raises_and_writes_processor_cfg(tmp_path: Path):
+    model = _tiny_model()
+    model_dir = tmp_path / "ckpt_no_proc"
+    model.save_pretrained(model_dir)
+    pkg_dir = tmp_path / "out_pkg_proc"
+
+    # Non-existent --benchmark-report must raise FileNotFoundError.
+    with pytest.raises(FileNotFoundError, match="Benchmark report not found"):
+        publish_main(
+            [
+                "--model-dir",
+                str(model_dir),
+                "--package-dir",
+                str(pkg_dir),
+                "--benchmark-report",
+                str(tmp_path / "does_not_exist.json"),
+                "--skip-upload",
+            ]
+        )
+
+    # Even when --model-dir has no processor config, packaging still writes one.
+    rc = publish_main(
+        [
+            "--model-dir",
+            str(model_dir),
+            "--package-dir",
+            str(pkg_dir),
+            "--no-onnx",
+            "--skip-upload",
+        ]
+    )
+    assert rc == 0
+    assert (pkg_dir / "omni_embed_processor_config.json").exists()
+
+
+def test_st_module_load_forwards_hub_kwargs_and_handles_st_kwargs(tmp_path: Path):
+    model = _tiny_model()
+    processor = OmniEmbedProcessor.create_stub(image_size=32, max_length=16, sample_rate=48000)
+    save_dir = tmp_path / "st_mod_kwargs"
+    model.save_pretrained(save_dir)
+    processor.save_pretrained(save_dir)
+
+    with patch(
+        "omni_embed.st_omni_embed.OmniEmbedProcessor.from_pretrained",
+        wraps=OmniEmbedProcessor.from_pretrained,
+    ) as spy_proc:
+        loaded = OmniEmbedSTModule.load(
+            str(save_dir),
+            token="hf_secret_dummy",
+            cache_folder="/tmp/hf_cache_dummy",
+            revision="v1.0",
+            local_files_only=True,
+            model_kwargs={"torch_dtype": torch.float32},
+            processor_kwargs={},
+            config_kwargs={},
+            backend="torch",
+            init_defaults={"ignored": True},
+        )
+        assert loaded.get_sentence_embedding_dimension() == 1024
+        spy_proc.assert_called_once()
+        call_kwargs = spy_proc.call_args.kwargs
+        assert call_kwargs["token"] == "hf_secret_dummy"
+        assert call_kwargs["cache_dir"] == "/tmp/hf_cache_dummy"
+        assert call_kwargs["revision"] == "v1.0"
+        assert call_kwargs["local_files_only"] is True
+
+
+def test_processor_from_pretrained_downloads_config_from_private_hub_repo(tmp_path: Path):
+    cfg_file = tmp_path / "omni_embed_processor_config.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "is_stub": True,
+                "image_size": 32,
+                "max_length": 16,
+                "audio_sample_rate": 48000,
+                "max_audio_seconds": 10.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with patch("huggingface_hub.hf_hub_download", return_value=str(cfg_file)) as mock_dl:
+        proc = OmniEmbedProcessor.from_pretrained(
+            "kunal0011/omni-embed-v1",
+            token="hf_tok",
+            cache_dir="/tmp/cache",
+            revision="rev1",
+            local_files_only=True,
+        )
+        assert proc.is_stub is True
+        mock_dl.assert_called_once_with(
+            repo_id="kunal0011/omni-embed-v1",
+            filename="omni_embed_processor_config.json",
+            token="hf_tok",
+            cache_dir="/tmp/cache",
+            revision="rev1",
+            local_files_only=True,
+        )
+
+
+def test_trainer_save_final_model_saves_processor_config(tmp_path: Path):
+    from omni_embed.trainer import OmniEmbedTrainer, TrainConfig
+
+    model = _tiny_model()
+    processor = OmniEmbedProcessor.create_stub(image_size=32, max_length=16, sample_rate=48000)
+    cfg = TrainConfig(
+        stage=1,
+        max_steps=1,
+        checkpoint_dir=str(tmp_path / "ckpt"),
+        use_tiny_test_backbones=True,
+    )
+    trainer = OmniEmbedTrainer(model=model, config=cfg, batcher=iter([]))
+    out_dir = trainer.save_final_model(processor=processor)
+    assert (out_dir / "config.json").exists()
+    assert (out_dir / "model.safetensors").exists()
+    assert (out_dir / "omni_embed_processor_config.json").exists()
+
+
+def test_eval_and_publish_notebook_guards_report_and_documents_npz():
+    nb = json.loads((REPO_ROOT / "notebooks" / "03_evaluate_and_publish.ipynb").read_text("utf-8"))
+    joined = "\n".join("".join(c["source"]) for c in nb["cells"])
+    assert "assert EVAL_REPORT.exists()" in joined
+    assert "queries_f32" in joined and "corpus_f32" in joined and "calibration_f32" in joined

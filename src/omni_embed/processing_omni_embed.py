@@ -663,6 +663,65 @@ class OmniEmbedProcessor:
                     vision_text_backbone=str(cfg.get("vision_text_backbone", vision_text_backbone)),
                     audio_backbone=str(cfg.get("audio_backbone", audio_backbone)),
                 )
+            if not path.exists():
+                repo_id = str(pretrained_model_name_or_path)
+                from huggingface_hub import hf_hub_download
+                from huggingface_hub.errors import (
+                    EntryNotFoundError,
+                    HfHubHTTPError,
+                    LocalEntryNotFoundError,
+                    RepositoryNotFoundError,
+                )
+
+                try:
+                    downloaded_cfg = hf_hub_download(
+                        repo_id=repo_id,
+                        filename=PROCESSOR_CONFIG_FILENAME,
+                        **hub_kwargs,
+                    )
+                except (
+                    EntryNotFoundError,
+                    RepositoryNotFoundError,
+                    LocalEntryNotFoundError,
+                    HfHubHTTPError,
+                    OSError,
+                    ValueError,
+                ):
+                    downloaded_cfg = None
+                if downloaded_cfg is not None:
+                    cfg = json.loads(Path(downloaded_cfg).read_text(encoding="utf-8"))
+                    if cfg.get("is_stub"):
+                        return cls.create_stub(
+                            image_size=int(cfg["image_size"]),
+                            max_length=int(cfg["max_length"]),
+                            sample_rate=int(cfg["audio_sample_rate"]),
+                            max_audio_seconds=float(
+                                cfg.get("max_audio_seconds", max_audio_seconds)
+                            ),
+                        )
+                    tokenizer = AutoTokenizer.from_pretrained(
+                        repo_id, subfolder="tokenizer", **hub_kwargs
+                    )
+                    image_processor = AutoImageProcessor.from_pretrained(
+                        repo_id, subfolder="image_processor", **hub_kwargs
+                    )
+                    audio_feature_extractor = AutoFeatureExtractor.from_pretrained(
+                        repo_id, subfolder="audio_feature_extractor", **hub_kwargs
+                    )
+                    return cls(
+                        tokenizer=tokenizer,
+                        image_processor=image_processor,
+                        audio_feature_extractor=audio_feature_extractor,
+                        image_size=int(cfg.get("image_size", image_size)),
+                        max_length=int(cfg.get("max_length", max_length)),
+                        audio_sample_rate=int(cfg.get("audio_sample_rate", audio_sample_rate)),
+                        max_audio_seconds=float(cfg.get("max_audio_seconds", max_audio_seconds)),
+                        is_stub=False,
+                        vision_text_backbone=str(
+                            cfg.get("vision_text_backbone", vision_text_backbone)
+                        ),
+                        audio_backbone=str(cfg.get("audio_backbone", audio_backbone)),
+                    )
             vision_text_backbone = str(pretrained_model_name_or_path)
 
         tokenizer = AutoTokenizer.from_pretrained(vision_text_backbone, **hub_kwargs)

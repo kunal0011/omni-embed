@@ -439,12 +439,18 @@ def publish_to_hub(
     force_publish: bool = False,
     commit_message: str = "Upload OmniEmbed model package",
 ) -> str:
-    """Optionally enforce release gates and upload a packaged directory to Hugging Face Hub."""
+    """Enforce release gates and upload a packaged directory to Hugging Face Hub."""
     pkg_dir = Path(package_dir)
     if not pkg_dir.is_dir():
         raise FileNotFoundError(f"Package directory does not exist: {pkg_dir}")
 
-    if benchmark_report is not None and base_image_text_r1 is not None:
+    if benchmark_report is None or base_image_text_r1 is None:
+        if not force_publish:
+            raise RuntimeError(
+                "Release gates failed: benchmark_report and base_image_text_r1 are required "
+                "before uploading (pass force_publish=True to override)."
+            )
+    else:
         passed, reasons = check_release_gates(
             benchmark_report,
             base_image_text_r1=base_image_text_r1,
@@ -556,14 +562,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     benchmark_report: dict[str, Any] = {}
-    if args.benchmark_report is not None and args.benchmark_report.exists():
+    if args.benchmark_report is not None:
+        if not args.benchmark_report.exists():
+            raise FileNotFoundError(f"Benchmark report not found: {args.benchmark_report}")
         benchmark_report = json.loads(args.benchmark_report.read_text(encoding="utf-8"))
 
     if args.model_dir is not None:
         model = OmniEmbedModel.from_pretrained(str(args.model_dir)).eval()
-        processor = None
         if (args.model_dir / "omni_embed_processor_config.json").exists():
             processor = OmniEmbedProcessor.from_pretrained(str(args.model_dir))
+        elif model.config.use_tiny_test_backbones:
+            processor = OmniEmbedProcessor.create_stub(
+                image_size=32,
+                max_length=16,
+                sample_rate=int(model.config.audio_sample_rate),
+            )
+        else:
+            processor = OmniEmbedProcessor.from_pretrained(
+                model.config.vision_text_backbone,
+                audio_backbone=model.config.audio_backbone,
+                token=args.token,
+            )
         dataset_revisions = _load_dataset_revisions(args.datasets_config)
         package_for_hub(
             model=model,

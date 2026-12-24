@@ -89,28 +89,53 @@ class OmniEmbedSTModule(InputModule):
         processor: OmniEmbedProcessor | None = None,
         trust_remote_code: bool = True,
         default_video_frames: int | None = None,
+        token: bool | str | None = None,
+        cache_dir: str | None = None,
+        revision: str | None = None,
+        local_files_only: bool = False,
+        config_kwargs: Mapping[str, Any] | None = None,
+        model_kwargs: Mapping[str, Any] | None = None,
+        processor_kwargs: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__()
         self.model_name_or_path = model_name_or_path
         self.trust_remote_code = trust_remote_code
 
+        hub_kwargs: dict[str, Any] = {
+            "trust_remote_code": trust_remote_code,
+            "local_files_only": local_files_only,
+        }
+        if token is not None:
+            hub_kwargs["token"] = token
+        if cache_dir is not None:
+            hub_kwargs["cache_dir"] = cache_dir
+        if revision is not None:
+            hub_kwargs["revision"] = revision
+
         if model is None:
             if model_name_or_path is None:
                 raise ValueError("Provide either 'model_name_or_path' or an initialized 'model'.")
+            resolved_cfg_kwargs = {**hub_kwargs, **(dict(config_kwargs) if config_kwargs else {})}
+            resolved_model_kwargs = {**hub_kwargs, **(dict(model_kwargs) if model_kwargs else {})}
+            cfg = OmniEmbedConfig.from_pretrained(model_name_or_path, **resolved_cfg_kwargs)
             model = OmniEmbedModel.from_pretrained(
                 model_name_or_path,
-                trust_remote_code=trust_remote_code,
-                **kwargs,
+                config=cfg,
+                **resolved_model_kwargs,
             )
         self.model = model
 
         if processor is None and model_name_or_path is not None:
             processor_cfg = Path(model_name_or_path) / "omni_embed_processor_config.json"
             if processor_cfg.exists() or not Path(model_name_or_path).exists():
+                resolved_proc_kwargs = {
+                    **hub_kwargs,
+                    **(dict(processor_kwargs) if processor_kwargs else {}),
+                }
                 processor = OmniEmbedProcessor.from_pretrained(
                     model_name_or_path,
-                    trust_remote_code=trust_remote_code,
+                    **resolved_proc_kwargs,
                 )
         self.processor = processor
         if self.processor is not None and self.processor.tokenizer is not None:
@@ -227,26 +252,40 @@ class OmniEmbedSTModule(InputModule):
         local_files_only: bool = False,
         trust_remote_code: bool = True,
         processor: OmniEmbedProcessor | None = None,
+        model_kwargs: Mapping[str, Any] | None = None,
+        processor_kwargs: Mapping[str, Any] | None = None,
+        config_kwargs: Mapping[str, Any] | None = None,
+        backend: str | None = None,
+        init_defaults: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> OmniEmbedSTModule:
+        del backend, init_defaults, kwargs
         path = str(Path(model_name_or_path) / subfolder) if subfolder else model_name_or_path
-        load_kwargs: dict[str, Any] = {
+        hub_kwargs: dict[str, Any] = {
             "trust_remote_code": trust_remote_code,
             "local_files_only": local_files_only,
         }
         if token is not None:
-            load_kwargs["token"] = token
+            hub_kwargs["token"] = token
         if cache_folder is not None:
-            load_kwargs["cache_dir"] = cache_folder
+            hub_kwargs["cache_dir"] = cache_folder
         if revision is not None:
-            load_kwargs["revision"] = revision
-        load_kwargs.update(kwargs)
+            hub_kwargs["revision"] = revision
 
-        cfg = OmniEmbedConfig.from_pretrained(path, **load_kwargs)
-        model = OmniEmbedModel.from_pretrained(path, config=cfg, **load_kwargs)
+        resolved_cfg_kwargs = {**hub_kwargs, **(dict(config_kwargs) if config_kwargs else {})}
+        resolved_model_kwargs = {**hub_kwargs, **(dict(model_kwargs) if model_kwargs else {})}
+        resolved_proc_kwargs = {**hub_kwargs, **(dict(processor_kwargs) if processor_kwargs else {})}
+
+        cfg = OmniEmbedConfig.from_pretrained(path, **resolved_cfg_kwargs)
+        model = OmniEmbedModel.from_pretrained(path, config=cfg, **resolved_model_kwargs)
         return cls(
             model_name_or_path=path,
             model=model,
             processor=processor,
             trust_remote_code=trust_remote_code,
+            token=token,
+            cache_dir=cache_folder,
+            revision=revision,
+            local_files_only=local_files_only,
+            processor_kwargs=resolved_proc_kwargs,
         )
