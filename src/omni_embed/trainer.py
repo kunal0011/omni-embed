@@ -19,6 +19,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 import yaml
+from peft import PeftModel
 from torch import nn
 
 from omni_embed.configuration_omni_embed import OmniEmbedConfig
@@ -202,6 +203,54 @@ def _atomic_write_torch_state(path: Path, state: dict[str, Any]) -> None:
         os.fsync(handle.fileno())
 
 
+def _atomic_replace_dir(tmp_dir: Path, target_dir: Path) -> None:
+    if target_dir.exists():
+        backup_dir = target_dir.with_name(f"{target_dir.name}.bak")
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir)
+        os.replace(target_dir, backup_dir)
+        try:
+            os.replace(tmp_dir, target_dir)
+        except Exception:
+            os.replace(backup_dir, target_dir)
+            raise
+        shutil.rmtree(backup_dir)
+    else:
+        os.replace(tmp_dir, target_dir)
+
+
+def _find_latest_checkpoint_state(ckpt_root: Path) -> tuple[int, Path] | None:
+    if not ckpt_root.exists() or not ckpt_root.is_dir():
+        return None
+    candidates: list[tuple[int, Path]] = []
+    for entry in ckpt_root.iterdir():
+        if not entry.is_dir():
+            continue
+        match = _STEP_DIR_RE.match(entry.name)
+        if not match:
+            continue
+        state_path = entry / _CHECKPOINT_FILENAME
+        if state_path.is_file():
+            candidates.append((int(match.group(1)), state_path))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0]
+
+
+def _resolve_trainer_state_path(path: Path) -> Path | None:
+    if path.is_file():
+        return path
+    if path.is_dir():
+        direct = path / _CHECKPOINT_FILENAME
+        if direct.is_file():
+            return direct
+        latest = _find_latest_checkpoint_state(path)
+        if latest is not None:
+            return latest[1]
+    return None
+
+
 class OmniEmbedTrainer:
     """Two-stage trainer supporting GradCache, LoRA, Binary QAT, and atomic checkpoints."""
 
@@ -354,8 +403,12 @@ class OmniEmbedTrainer:
             shutil.rmtree(tmp_dir)
         tmp_dir.mkdir(parents=True, exist_ok=True)
 
+        model_config = self.model.config.to_dict()
+        model_config["init_from_pretrained"] = False
+
         state: dict[str, Any] = {
             "model_state_dict": self.model.state_dict(),
+            "model_config": model_config,
             "loss_state_dict": self.loss_fn.state_dict(),
             "optimizer_state_dict": self.optimizer.state_dict(),
             "scheduler_state_dict": self.scheduler.state_dict(),
@@ -367,20 +420,7 @@ class OmniEmbedTrainer:
             state["anchor_teacher_state_dict"] = self.anchor_teacher.state_dict()
 
         _atomic_write_torch_state(tmp_dir / _CHECKPOINT_FILENAME, state)
-
-        if target_dir.exists():
-            backup_dir = ckpt_root / f"step_{step:08d}.bak"
-            if backup_dir.exists():
-                shutil.rmtree(backup_dir)
-            os.replace(target_dir, backup_dir)
-            try:
-                os.replace(tmp_dir, target_dir)
-            except Exception:
-                os.replace(backup_dir, target_dir)
-                raise
-            shutil.rmtree(backup_dir)
-        else:
-            os.replace(tmp_dir, target_dir)
+        _atomic_replace_dir(tmp_dir, target_dir)
 
         if self.config.hf_checkpoint_repo:
             try:
@@ -404,28 +444,49 @@ class OmniEmbedTrainer:
 
         return target_dir
 
+    def save_final_model(
+        self,
+        output_dir: str | Path | None = None,
+        *,
+        merge_lora: bool = True,
+        in_place: bool = False,
+    ) -> Path:
+        """Atomically export a clean HuggingFace ``save_pretrained`` model directory."""
+        target_dir = (
+            Path(output_dir)
+            if output_dir is not None
+            else Path(self.config.checkpoint_dir) / "final_model"
+        )
+        target_dir.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dir = target_dir.with_name(f"{target_dir.name}.tmp")
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+
+        has_lora = isinstance(self.model.text_encoder, PeftModel) or isinstance(
+            self.model.vision_encoder, PeftModel
+        )
+        if merge_lora and has_lora:
+            if in_place:
+                self.model.merge_and_unload_lora()
+                model_to_save = self.model
+            else:
+                model_to_save = copy.deepcopy(self.model)
+                model_to_save.merge_and_unload_lora()
+        else:
+            model_to_save = self.model
+
+        model_to_save.save_pretrained(str(tmp_dir))
+        _atomic_replace_dir(tmp_dir, target_dir)
+        return target_dir
+
     def load_latest_checkpoint(self) -> int:
         """Load the latest valid ``step_XXXXXXXX`` checkpoint if present; return its step."""
-        ckpt_root = Path(self.config.checkpoint_dir)
-        if not ckpt_root.exists():
+        latest = _find_latest_checkpoint_state(Path(self.config.checkpoint_dir))
+        if latest is None:
             return 0
 
-        candidates: list[tuple[int, Path]] = []
-        for entry in ckpt_root.iterdir():
-            if not entry.is_dir():
-                continue
-            match = _STEP_DIR_RE.match(entry.name)
-            if not match:
-                continue
-            state_path = entry / _CHECKPOINT_FILENAME
-            if state_path.is_file():
-                candidates.append((int(match.group(1)), state_path))
-
-        if not candidates:
-            return 0
-
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        _, state_path = candidates[0]
+        _, state_path = latest
         state = torch.load(state_path, map_location=self.device, weights_only=False)
 
         saved_stage = int(state.get("stage", self.config.stage))
@@ -512,15 +573,12 @@ class OmniEmbedTrainer:
         }
 
 
-def _build_model_from_config(cfg: TrainConfig) -> OmniEmbedModel:
-    if cfg.init_checkpoint:
-        return OmniEmbedModel.from_pretrained(cfg.init_checkpoint)
-
+def _default_model_kwargs_from_config(cfg: TrainConfig, *, init_from_pretrained: bool) -> dict[str, Any]:
     model_kwargs: dict[str, Any] = {
         "embed_dim": cfg.embed_dim,
         "default_video_frames": cfg.num_video_frames,
         "use_tiny_test_backbones": cfg.use_tiny_test_backbones,
-        "init_from_pretrained": not cfg.use_tiny_test_backbones,
+        "init_from_pretrained": init_from_pretrained,
     }
     if cfg.vision_text_backbone is not None:
         model_kwargs["vision_text_backbone"] = cfg.vision_text_backbone
@@ -532,7 +590,50 @@ def _build_model_from_config(cfg: TrainConfig) -> OmniEmbedModel:
         model_kwargs["backbone_dim"] = 64
         model_kwargs["temporal_layers"] = 1
         model_kwargs["temporal_heads"] = 4
+    return model_kwargs
 
+
+def _build_model_from_config(cfg: TrainConfig) -> OmniEmbedModel:
+    if cfg.init_checkpoint:
+        init_path = Path(cfg.init_checkpoint)
+        # (i) Standard HuggingFace save_pretrained() directory.
+        if init_path.is_dir() and (init_path / "config.json").is_file():
+            return OmniEmbedModel.from_pretrained(str(init_path))
+
+        # (ii) step_XXXXXXXX directory or trainer_state.pt file, or (iii) checkpoint root dir.
+        state_path = _resolve_trainer_state_path(init_path)
+        if state_path is not None:
+            state = torch.load(state_path, map_location="cpu", weights_only=False)
+            model_state = state["model_state_dict"]
+            if any(".lora_A." in key or ".lora_B." in key for key in model_state):
+                raise ValueError(
+                    f"Checkpoint {state_path} contains unmerged LoRA weights; "
+                    "pass a merged final_model/ directory as init_checkpoint instead."
+                )
+            saved_model_cfg = state.get("model_config")
+            if isinstance(saved_model_cfg, Mapping):
+                model_cfg_dict = dict(saved_model_cfg)
+                model_cfg_dict["init_from_pretrained"] = False
+                model_cfg = OmniEmbedConfig.from_dict(model_cfg_dict)
+            else:
+                model_cfg = OmniEmbedConfig(
+                    **_default_model_kwargs_from_config(cfg, init_from_pretrained=False)
+                )
+            model = OmniEmbedModel(model_cfg)
+            model.load_state_dict(model_state)
+            return model
+
+        if init_path.exists():
+            raise FileNotFoundError(
+                f"No pretrained model (config.json) or trainer checkpoint "
+                f"({_CHECKPOINT_FILENAME}) found at {init_path}."
+            )
+        return OmniEmbedModel.from_pretrained(cfg.init_checkpoint)
+
+    model_kwargs = _default_model_kwargs_from_config(
+        cfg,
+        init_from_pretrained=not cfg.use_tiny_test_backbones,
+    )
     return OmniEmbedModel(OmniEmbedConfig(**model_kwargs))
 
 
@@ -604,6 +705,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         trainer.load_latest_checkpoint()
 
     metrics = trainer.train()
+    if metrics["global_step"] > 0:
+        trainer.save_final_model(merge_lora=(cfg.stage == 2), in_place=True)
     print(json.dumps(metrics, indent=2))
     return 0
 

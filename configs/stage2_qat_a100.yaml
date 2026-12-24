@@ -19,6 +19,9 @@ checkpoint_dir: checkpoints/stage2_qat_a100
 save_every_steps: 500
 # Set to "kunal0011/omni-embed-v1" to sync atomic checkpoints to Hugging Face Hub.
 hf_checkpoint_repo: null
+# Path to Stage 1 final_model/ dir, step_XXXXXXXX dir, trainer_state.pt, or checkpoint root.
+# init_checkpoint: checkpoints/stage1_a100_40gb
+init_checkpoint: null
 datasets_config: configs/datasets.yaml
 use_tiny_test_backbones: false
 embed_dim: 1024
