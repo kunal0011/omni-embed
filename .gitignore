@@ -13,3 +13,5 @@ checkpoints/
 data_cache/
 onnx_exports/
 .DS_Store
+.worktrees/
+.superpowers/
