@@ -188,3 +188,74 @@ def test_lora_merge_preserves_eval_outputs():
         i_after = model.encode_image(img)
     assert torch.allclose(t_before, t_after, atol=1e-5)
     assert torch.allclose(i_before, i_after, atol=1e-5)
+
+
+def test_real_siglip_lora_excludes_head_attention_out_proj_and_merges_cleanly():
+    from transformers import ClapAudioConfig, SiglipTextConfig, SiglipVisionConfig
+
+    audio_cfg = ClapAudioConfig(
+        num_mel_bins=16,
+        spec_size=32,
+        patch_size=4,
+        patch_stride=[4, 4],
+        patch_embeds_hidden_size=16,
+        depths=[1, 1],
+        num_attention_heads=[2, 2],
+        window_size=4,
+        hidden_size=32,
+    )
+    text_cfg = SiglipTextConfig(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        max_position_embeddings=16,
+    )
+    vision_cfg = SiglipVisionConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        image_size=32,
+        patch_size=16,
+    )
+    cfg = OmniEmbedConfig(
+        backbone_dim=32,
+        embed_dim=1024,
+        temporal_layers=1,
+        temporal_heads=4,
+        init_from_pretrained=False,
+        use_tiny_test_backbones=False,
+        text_config=text_cfg.to_dict(),
+        vision_config=vision_cfg.to_dict(),
+        audio_config=audio_cfg.to_dict(),
+    )
+    model = OmniEmbedModel(cfg).eval()
+    model.freeze_anchor()
+    model.apply_stage2_lora(r=4, alpha=8, dropout=0.0)
+
+    vision_lora_names = [
+        name for name, _ in model.vision_encoder.named_parameters() if "lora_" in name
+    ]
+    assert vision_lora_names, "Expected LoRA parameters on vision encoder self-attention layers"
+    assert not any("head.attention.out_proj" in name for name in vision_lora_names)
+    assert any("encoder.layers.0.self_attn.out_proj" in name for name in vision_lora_names)
+
+    x = torch.randint(0, 100, (2, 8))
+    img = torch.randn(2, 3, 32, 32)
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if "lora_B" in name:
+                p.fill_(0.05)
+        t_before = model.encode_text(x)
+        i_before = model.encode_image(img)
+
+    model.merge_and_unload_lora()
+    model.eval()
+    with torch.no_grad():
+        t_after = model.encode_text(x)
+        i_after = model.encode_image(img)
+
+    assert torch.allclose(t_before, t_after, atol=1e-5)
+    assert torch.allclose(i_before, i_after, atol=1e-5)

@@ -365,17 +365,28 @@ class OmniEmbedModel(PreTrainedModel):
         dropout: float = 0.05,
     ) -> None:
         """Stage 2: attach LoRA adapters to text and vision encoder attention projections."""
-        lora_config = LoraConfig(
-            r=r,
-            lora_alpha=alpha,
-            lora_dropout=dropout,
-            target_modules=list(self._lora_target_modules),
-            bias="none",
-        )
         if not isinstance(self.text_encoder, PeftModel):
-            self.text_encoder = get_peft_model(self.text_encoder, lora_config)
+            text_lora_config = LoraConfig(
+                r=r,
+                lora_alpha=alpha,
+                lora_dropout=dropout,
+                target_modules=list(self._lora_target_modules),
+                bias="none",
+            )
+            self.text_encoder = get_peft_model(self.text_encoder, text_lora_config)
         if not isinstance(self.vision_encoder, PeftModel):
-            self.vision_encoder = get_peft_model(self.vision_encoder, lora_config)
+            # Exclude SiglipVisionModel.head.attention.out_proj: nn.MultiheadAttention reads
+            # .weight directly and bypasses the wrapped module forward(), producing dead LoRA
+            # weights and pre/post-merge divergence.
+            vision_lora_config = LoraConfig(
+                r=r,
+                lora_alpha=alpha,
+                lora_dropout=dropout,
+                target_modules=list(self._lora_target_modules),
+                exclude_modules=["head.attention.out_proj"],
+                bias="none",
+            )
+            self.vision_encoder = get_peft_model(self.vision_encoder, vision_lora_config)
 
     def merge_and_unload_lora(self) -> None:
         """Merge Stage 2 LoRA adapters back into the text and vision encoders."""
