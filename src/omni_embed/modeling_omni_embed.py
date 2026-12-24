@@ -137,7 +137,7 @@ class _TinyVisionEncoder(nn.Module):
     def __init__(self, hidden_dim: int) -> None:
         super().__init__()
         self.patch = nn.Conv2d(3, hidden_dim, kernel_size=4, stride=4)
-        self.pool = nn.AdaptiveAvgPool2d((4, 4))
+        self.pool = nn.AvgPool2d(kernel_size=2, stride=2)
         self.block = _TinyAttentionBlock(hidden_dim)
 
     def forward(self, pixel_values: torch.Tensor) -> BaseModelOutputWithPooling:
@@ -150,7 +150,7 @@ class _TinyAudioEncoder(nn.Module):
     def __init__(self, hidden_dim: int) -> None:
         super().__init__()
         self.patch = nn.Conv2d(1, hidden_dim, kernel_size=4, stride=4)
-        self.pool = nn.AdaptiveAvgPool2d((4, 4))
+        self.pool = nn.AvgPool2d(kernel_size=2, stride=2)
         self.block = _TinyAttentionBlock(hidden_dim)
 
     def forward(
