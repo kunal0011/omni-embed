@@ -20,6 +20,14 @@ from transformers import AutoFeatureExtractor, AutoImageProcessor, AutoTokenizer
 PROCESSOR_CONFIG_FILENAME = "omni_embed_processor_config.json"
 DEFAULT_VISION_TEXT_BACKBONE = "google/siglip2-base-patch16-224"
 DEFAULT_AUDIO_BACKBONE = "laion/clap-htsat-unfused"
+_FORWARDED_HUB_KWARGS = (
+    "cache_dir",
+    "force_download",
+    "local_files_only",
+    "proxies",
+    "revision",
+    "token",
+)
 
 
 def sample_frame_indices(num_frames: int, target_frames: int) -> list[int]:
@@ -38,6 +46,8 @@ def sample_frame_indices(num_frames: int, target_frames: int) -> list[int]:
 
 def _to_mono_float32(waveform: np.ndarray) -> np.ndarray:
     arr = np.asarray(waveform, dtype=np.float32)
+    if arr.size == 0:
+        return np.zeros((0,), dtype=np.float32)
     if arr.ndim == 1:
         return np.ascontiguousarray(arr, dtype=np.float32)
     if arr.ndim == 2:
@@ -176,6 +186,53 @@ def _to_rgb_pil(frame: Image.Image | np.ndarray) -> Image.Image:
     raise TypeError(f"Expected PIL.Image or np.ndarray frame, got {type(frame).__name__}.")
 
 
+def _decode_video_frames_from_container(
+    container: av.container.InputContainer,
+    num_frames: int,
+) -> list[Image.Image]:
+    """Decode only the sampled frames instead of converting every frame to PIL RGB."""
+    stream = container.streams.video[0]
+    reported_frames = int(stream.frames) if stream.frames else 0
+
+    if reported_frames > 0:
+        target_indices = sample_frame_indices(reported_frames, num_frames)
+        needed = set(target_indices)
+        max_needed = max(needed)
+        kept: dict[int, Image.Image] = {}
+        for idx, frame in enumerate(container.decode(video=0)):
+            if idx in needed:
+                kept[idx] = frame.to_image().convert("RGB")
+            if idx >= max_needed:
+                break
+        if not kept:
+            return []
+        max_kept = max(kept)
+        resolved: list[Image.Image] = []
+        for target_idx in target_indices:
+            if target_idx in kept:
+                resolved.append(kept[target_idx])
+            else:
+                # Container header over-reported frame count; reuse the nearest decoded frame.
+                fallback_idx = max((k for k in kept if k <= target_idx), default=max_kept)
+                resolved.append(kept[fallback_idx])
+        return resolved
+
+    # Unknown frame count: bounded stride-doubling buffer avoids eager RAM blowup.
+    cap = max(num_frames * 8, 128)
+    stride = 1
+    candidates: list[Image.Image] = []
+    for idx, frame in enumerate(container.decode(video=0)):
+        if idx % stride == 0:
+            candidates.append(frame.to_image().convert("RGB"))
+            if len(candidates) >= cap:
+                candidates = candidates[::2]
+                stride *= 2
+    if not candidates:
+        return []
+    indices = sample_frame_indices(len(candidates), num_frames)
+    return [candidates[i] for i in indices]
+
+
 def load_video_frames(
     video_source: str | Path | list[Image.Image] | np.ndarray,
     num_frames: int = 8,
@@ -209,15 +266,12 @@ def load_video_frames(
             if not container.streams.video:
                 raise ValueError(f"No video stream found in {path}.")
             has_audio = bool(container.streams.audio)
-            raw_frames = [frame.to_image().convert("RGB") for frame in container.decode(video=0)]
+            sampled = _decode_video_frames_from_container(container, num_frames)
         finally:
             container.close()
 
-        if not raw_frames:
+        if not sampled:
             raise ValueError(f"video_source {path} must contain at least 1 decodable frame.")
-
-        indices = sample_frame_indices(len(raw_frames), num_frames)
-        sampled = [raw_frames[i] for i in indices]
 
         audio: np.ndarray | None = None
         if extract_video_audio and has_audio:
@@ -333,6 +387,21 @@ class _StubAudioFeatureExtractor:
 class OmniEmbedProcessor:
     """Unified processor wrapping text tokenizer, image processor, and audio extractor."""
 
+    _auto_class: str | None = None
+
+    @classmethod
+    def register_for_auto_class(cls, auto_class: str | type = "AutoProcessor") -> None:
+        """Register this processor class for HuggingFace ``AutoProcessor`` loading."""
+        if not isinstance(auto_class, str):
+            auto_class = auto_class.__name__
+
+        import transformers.models.auto as auto_module
+
+        if not hasattr(auto_module, auto_class):
+            raise ValueError(f"{auto_class} is not a valid auto class.")
+
+        cls._auto_class = auto_class
+
     def __init__(
         self,
         tokenizer: Any = None,
@@ -382,12 +451,26 @@ class OmniEmbedProcessor:
         )
 
     def _normalize_video_batch(self, videos: Any) -> list[Any]:
-        if isinstance(videos, (str, Path, np.ndarray)):
+        if isinstance(videos, (str, Path)):
             return [videos]
+        if isinstance(videos, np.ndarray):
+            if videos.ndim == 5:
+                if videos.shape[0] == 0:
+                    raise ValueError("videos batch must not be empty.")
+                return [videos[i] for i in range(videos.shape[0])]
+            if videos.ndim == 4:
+                return [videos]
+            raise ValueError(
+                f"Expected video array with 4D [T, H, W, C] or 5D [B, T, H, W, C], "
+                f"got shape {videos.shape}."
+            )
         if isinstance(videos, (list, tuple)):
             if not videos:
                 raise ValueError("videos batch must not be empty.")
-            if isinstance(videos[0], Image.Image):
+            first = videos[0]
+            if isinstance(first, Image.Image) or (
+                isinstance(first, np.ndarray) and first.ndim == 3
+            ):
                 return [videos]
             return list(videos)
         raise TypeError(f"Unsupported videos input type: {type(videos).__name__}.")
@@ -460,13 +543,15 @@ class OmniEmbedProcessor:
                 batch_size, num_frames, *flat_pixels.shape[1:]
             )
 
-            if extract_video_audio and any(a is not None for a in extracted_audios):
+            if extract_video_audio and any(a is not None and a.size > 0 for a in extracted_audios):
                 if self.audio_feature_extractor is None:
                     raise RuntimeError(
                         "No audio_feature_extractor configured on OmniEmbedProcessor."
                     )
                 wav_batch = [
-                    np.zeros((self.audio_sample_rate,), dtype=np.float32) if a is None else a
+                    np.zeros((self.audio_sample_rate,), dtype=np.float32)
+                    if (a is None or a.size == 0)
+                    else a
                     for a in extracted_audios
                 ]
                 aud_out = self.audio_feature_extractor(
@@ -491,6 +576,9 @@ class OmniEmbedProcessor:
                 )
                 for src in audio_list
             ]
+            for wav in waveforms:
+                if wav.size == 0:
+                    raise ValueError("Empty audio waveform")
             aud_out = self.audio_feature_extractor(
                 waveforms,
                 sampling_rate=self.audio_sample_rate,
@@ -539,8 +627,11 @@ class OmniEmbedProcessor:
         max_length: int = 64,
         audio_sample_rate: int = 48000,
         max_audio_seconds: float = 10.0,
+        **kwargs: Any,
     ) -> OmniEmbedProcessor:
         """Load a saved OmniEmbedProcessor directory or build from HuggingFace backbones."""
+        hub_kwargs = {k: kwargs[k] for k in _FORWARDED_HUB_KWARGS if k in kwargs}
+
         if pretrained_model_name_or_path is not None:
             path = Path(pretrained_model_name_or_path)
             cfg_path = path / PROCESSOR_CONFIG_FILENAME
@@ -553,10 +644,12 @@ class OmniEmbedProcessor:
                         sample_rate=int(cfg["audio_sample_rate"]),
                         max_audio_seconds=float(cfg.get("max_audio_seconds", max_audio_seconds)),
                     )
-                tokenizer = AutoTokenizer.from_pretrained(str(path / "tokenizer"))
-                image_processor = AutoImageProcessor.from_pretrained(str(path / "image_processor"))
+                tokenizer = AutoTokenizer.from_pretrained(str(path / "tokenizer"), **hub_kwargs)
+                image_processor = AutoImageProcessor.from_pretrained(
+                    str(path / "image_processor"), **hub_kwargs
+                )
                 audio_feature_extractor = AutoFeatureExtractor.from_pretrained(
-                    str(path / "audio_feature_extractor")
+                    str(path / "audio_feature_extractor"), **hub_kwargs
                 )
                 return cls(
                     tokenizer=tokenizer,
@@ -572,9 +665,9 @@ class OmniEmbedProcessor:
                 )
             vision_text_backbone = str(pretrained_model_name_or_path)
 
-        tokenizer = AutoTokenizer.from_pretrained(vision_text_backbone)
-        image_processor = AutoImageProcessor.from_pretrained(vision_text_backbone)
-        audio_feature_extractor = AutoFeatureExtractor.from_pretrained(audio_backbone)
+        tokenizer = AutoTokenizer.from_pretrained(vision_text_backbone, **hub_kwargs)
+        image_processor = AutoImageProcessor.from_pretrained(vision_text_backbone, **hub_kwargs)
+        audio_feature_extractor = AutoFeatureExtractor.from_pretrained(audio_backbone, **hub_kwargs)
         return cls(
             tokenizer=tokenizer,
             image_processor=image_processor,

@@ -249,3 +249,159 @@ def test_processor_from_pretrained_real_backends_branch():
     assert proc(text=["x"])["input_ids"].shape == (1, 4)
     with pytest.raises(ValueError, match="return_tensors"):
         proc(text=["x"], return_tensors="tf")
+
+
+def test_processor_register_for_auto_class_and_from_pretrained_kwargs():
+    orig_auto_class = OmniEmbedProcessor._auto_class
+    try:
+        OmniEmbedProcessor.register_for_auto_class("AutoProcessor")
+        assert OmniEmbedProcessor._auto_class == "AutoProcessor"
+        with pytest.raises(ValueError, match="not a valid auto class"):
+            OmniEmbedProcessor.register_for_auto_class("NotARealAutoClass")
+    finally:
+        OmniEmbedProcessor._auto_class = orig_auto_class
+
+    mock_tok = MagicMock()
+    mock_img = MagicMock()
+    mock_aud = MagicMock()
+    with (
+        patch(
+            "omni_embed.processing_omni_embed.AutoTokenizer.from_pretrained",
+            return_value=mock_tok,
+        ) as p_tok,
+        patch(
+            "omni_embed.processing_omni_embed.AutoImageProcessor.from_pretrained",
+            return_value=mock_img,
+        ) as p_img,
+        patch(
+            "omni_embed.processing_omni_embed.AutoFeatureExtractor.from_pretrained",
+            return_value=mock_aud,
+        ) as p_aud,
+    ):
+        OmniEmbedProcessor.from_pretrained(
+            vision_text_backbone="google/siglip2-base-patch16-224",
+            audio_backbone="laion/clap-htsat-unfused",
+            cache_dir="/tmp/hf-cache",
+            local_files_only=True,
+            revision="main",
+            token="tok",
+            trust_remote_code=True,
+            _from_auto=True,
+        )
+
+    expected_kwargs = {
+        "cache_dir": "/tmp/hf-cache",
+        "local_files_only": True,
+        "revision": "main",
+        "token": "tok",
+    }
+    p_tok.assert_called_once_with("google/siglip2-base-patch16-224", **expected_kwargs)
+    p_img.assert_called_once_with("google/siglip2-base-patch16-224", **expected_kwargs)
+    p_aud.assert_called_once_with("laion/clap-htsat-unfused", **expected_kwargs)
+
+
+def test_processor_empty_audio_guard_with_real_clap_extractor(tmp_path):
+    from transformers import ClapFeatureExtractor
+
+    clap_fe = ClapFeatureExtractor(sampling_rate=48000, truncation="rand_trunc")
+    proc = OmniEmbedProcessor.create_stub(image_size=32, max_length=16, sample_rate=48000)
+    proc.audio_feature_extractor = clap_fe
+
+    # Standalone empty audio raises cleanly instead of ZeroDivisionError in CLAP.
+    with pytest.raises(ValueError, match="Empty audio waveform"):
+        proc(audios=[np.zeros(0, dtype=np.float32)])
+
+    # Empty audio stream inside a video batch falls back to silence cleanly.
+    video_with_audio = tmp_path / "with_audio.mp4"
+    video_no_audio = tmp_path / "no_audio.mp4"
+    _write_test_video(video_with_audio, num_frames=4, fps=4, with_audio=True, audio_sr=48000)
+    _write_test_video(video_no_audio, num_frames=4, fps=4, with_audio=False)
+
+    from pathlib import Path
+
+    orig_load = load_video_frames
+
+    def _mock_load(video_source, **kwargs):
+        frames, audio = orig_load(video_source, **kwargs)
+        if Path(video_source) == video_no_audio:
+            return frames, np.zeros(0, dtype=np.float32)
+        return frames, audio
+
+    with patch("omni_embed.processing_omni_embed.load_video_frames", side_effect=_mock_load):
+        out = proc(
+            videos=[video_with_audio, video_no_audio],
+            num_frames=4,
+            extract_video_audio=True,
+        )
+
+    assert out["video_pixel_values"].shape == (2, 4, 3, 32, 32)
+    assert out["audio_features"].shape == (2, 1, 1001, 64)
+
+
+def test_load_video_frames_lazy_decoding_known_and_unknown_counts():
+    class _FakeFrame:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.converted = 0
+
+        def to_image(self) -> Image.Image:
+            self.converted += 1
+            return Image.new("RGB", (8, 8), color=(self.idx % 256, 0, 0))
+
+    # Case 1: Known frame count (100) decodes only the 8 sampled indices.
+    frames_100 = [_FakeFrame(i) for i in range(100)]
+    container = MagicMock()
+    container.streams.video = [MagicMock(frames=100)]
+    container.streams.audio = []
+    container.decode.return_value = iter(frames_100)
+    with patch("omni_embed.processing_omni_embed.av.open", return_value=container):
+        sampled, audio = load_video_frames("fake_100.mp4", num_frames=8)
+    assert len(sampled) == 8 and audio is None
+    assert sum(f.converted for f in frames_100) == 8
+
+    # Case 2: Over-reported frame count (header says 10, only 8 exist) falls back safely.
+    frames_8 = [_FakeFrame(i) for i in range(8)]
+    container_over = MagicMock()
+    container_over.streams.video = [MagicMock(frames=10)]
+    container_over.streams.audio = []
+    container_over.decode.return_value = iter(frames_8)
+    with patch("omni_embed.processing_omni_embed.av.open", return_value=container_over):
+        sampled_over, _ = load_video_frames("fake_over.mp4", num_frames=6)
+    assert len(sampled_over) == 6
+    assert all(isinstance(img, Image.Image) for img in sampled_over)
+
+    # Case 3: Unknown frame count (0) uses bounded stride-doubling buffer.
+    frames_500 = [_FakeFrame(i) for i in range(500)]
+    container_unk = MagicMock()
+    container_unk.streams.video = [MagicMock(frames=0)]
+    container_unk.streams.audio = []
+    container_unk.decode.return_value = iter(frames_500)
+    with patch("omni_embed.processing_omni_embed.av.open", return_value=container_unk):
+        sampled_unk, _ = load_video_frames("fake_unknown.mp4", num_frames=8)
+    assert len(sampled_unk) == 8
+    total_converted = sum(f.converted for f in frames_500)
+    assert total_converted < 500
+
+
+def test_to_mono_empty_and_normalize_video_batch_variants():
+    empty_stereo = np.zeros((0, 2), dtype=np.float32)
+    out_audio = load_audio_waveform(empty_stereo, target_sr=48000, max_seconds=1.0)
+    assert out_audio.dtype == np.float32
+    assert out_audio.shape == (0,)
+    assert not np.isnan(out_audio).any()
+
+    proc = OmniEmbedProcessor.create_stub(image_size=32, max_length=16, sample_rate=48000)
+
+    # Single video passed as list of 3D [H, W, C] numpy frames.
+    single_np_frames = [np.zeros((24, 24, 3), dtype=np.uint8) for _ in range(5)]
+    out_single = proc(videos=single_np_frames, num_frames=4)
+    assert out_single["video_pixel_values"].shape == (1, 4, 3, 32, 32)
+
+    # Batched 5D numpy array [B, T, H, W, C].
+    batched_np = np.zeros((2, 6, 24, 24, 3), dtype=np.uint8)
+    out_batch = proc(videos=batched_np, num_frames=4)
+    assert out_batch["video_pixel_values"].shape == (2, 4, 3, 32, 32)
+
+    # Empty 5D batch raises ValueError.
+    with pytest.raises(ValueError, match="must not be empty"):
+        proc(videos=np.zeros((0, 4, 24, 24, 3), dtype=np.uint8), num_frames=4)
