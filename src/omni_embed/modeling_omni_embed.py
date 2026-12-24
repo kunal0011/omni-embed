@@ -364,7 +364,11 @@ class OmniEmbedModel(PreTrainedModel):
         alpha: int = 32,
         dropout: float = 0.05,
     ) -> None:
-        """Stage 2: attach LoRA adapters to text and vision encoder attention projections."""
+        """Stage 2: attach LoRA adapters to SigLIP 2 text and vision encoder attention projections.
+
+        The compact ~31M CLAP HTSAT ``audio_encoder`` remains fully trainable instead of
+        receiving LoRA adapters.
+        """
         if not isinstance(self.text_encoder, PeftModel):
             text_lora_config = LoraConfig(
                 r=r,

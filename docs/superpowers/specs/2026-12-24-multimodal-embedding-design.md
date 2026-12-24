@@ -121,7 +121,7 @@ Audio ──▶ CLAP HTSAT Audio Encoder (768) ───────────
     - Goal: Pull Video and Audio into the SigLIP 2 text anchor space and establish Matryoshka ordering (`[128, 256, 512, 1024]`) without degrading image/text semantics.
     - Target budget: ~15,000–25,000 optimizer steps (~6–10h on A100).
   - **Stage 2 — Joint LoRA Fine-Tuning + Binary QAT:**
-    - Trainable: Add LoRA (`r=16, alpha=32, target_modules=["q_proj", "k_proj", "v_proj", "out_proj"]`) to SigLIP 2 text & vision encoders + CLAP audio encoder; keep projection heads and `TemporalVideoAdapter` trainable.
+    - Trainable: Add LoRA (`r=16, alpha=32, target_modules=["q_proj", "k_proj", "v_proj", "out_proj"]`) to the SigLIP 2 text & vision anchor encoders; keep the compact ~31M CLAP HTSAT `audio_encoder`, projection heads, and `TemporalVideoAdapter` fully trainable.
     - Enable Binary QAT (`λ_bin = 0.5`) plus **Anchor Preservation Distillation** (`λ_distill = 0.2`, MSE/cosine loss keeping Stage 2 text embeddings close to frozen Stage 1 text anchor geometry so Image↔Text and Text↔Text semantics do not drift).
     - Goal: Tighten cross-modal alignment across all 4 modalities simultaneously and optimize the embedding geometry for 1-bit binary quantization.
     - Target budget: ~10,000–15,000 optimizer steps (~6–10h on A100).

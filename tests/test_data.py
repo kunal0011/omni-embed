@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
+import av
 import numpy as np
 import pytest
 import soundfile as sf
@@ -16,6 +17,7 @@ from omni_embed.data import (
     DatasetSpec,
     ResilientModalityStream,
     RoundRobinModalityBatcher,
+    _decode_raw_media,
     build_streaming_dataloader,
     check_datasets,
     load_dataset_registry,
@@ -543,3 +545,44 @@ def test_load_dataset_registry_rejects_duplicate_names_and_interleaver_preserves
     assert len(batches) == 1
     assert batches[0][0] == "text"
     assert batches[0][1]["input_ids"].shape == (2, 8)
+
+
+def _make_video_bytes(colors: list[tuple[int, int, int]], size: int = 16) -> bytes:
+    buf = io.BytesIO()
+    with av.open(buf, mode="w", format="mp4") as container:
+        stream = container.add_stream("mpeg4", rate=10)
+        stream.width = size
+        stream.height = size
+        stream.pix_fmt = "yuv420p"
+        for rgb in colors:
+            arr = np.empty((size, size, 3), dtype=np.uint8)
+            arr[:, :, 0] = rgb[0]
+            arr[:, :, 1] = rgb[1]
+            arr[:, :, 2] = rgb[2]
+            frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    return buf.getvalue()
+
+
+def test_decode_raw_media_video_bytes_samples_uniformly():
+    # 12 frames with monotonically increasing luminance from dark (0) to bright (220).
+    colors = [(i * 20, i * 20, i * 20) for i in range(12)]
+    video_bytes = _make_video_bytes(colors)
+
+    frames = _decode_raw_media(
+        {"bytes": video_bytes, "path": None},
+        modality="video",
+        num_frames=4,
+    )
+    assert len(frames) == 4
+    means = [float(np.asarray(f).mean()) for f in frames]
+    # Uniformly sampled indices [0, 4, 7, 11] span dark start -> bright end.
+    # Consecutive first-4 decoding [0, 1, 2, 3] would have last mean <= 70.
+    assert means[0] < 30.0
+    assert means[1] > 55.0
+    assert means[2] > 110.0
+    assert means[3] > 190.0
+    assert means == sorted(means)

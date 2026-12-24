@@ -332,9 +332,20 @@ def check_release_gates(
     f32_1024 = image_text.get("1024_float32") or {}
 
     r1 = f32_1024.get("R@1")
-    if r1 is None or not np.isfinite(r1):
+    r1_valid = r1 is not None and np.isfinite(r1)
+    base_r1_valid = (
+        base_image_text_r1 is not None
+        and np.isfinite(base_image_text_r1)
+        and 0.0 <= float(base_image_text_r1) <= 1.0
+    )
+    if not r1_valid:
         reasons.append("Missing or non-finite image_text 1024_float32 R@1 metric.")
-    else:
+    if not base_r1_valid:
+        reasons.append(
+            f"Missing, non-finite, or out-of-range base_image_text_r1 ({base_image_text_r1!r}); "
+            "expected a finite value in [0.0, 1.0]."
+        )
+    if r1_valid and base_r1_valid:
         drift = float(base_image_text_r1) - float(r1)
         if drift > MAX_ANCHOR_DRIFT_R1 + _BOUNDARY_EPS:
             reasons.append(

@@ -491,3 +491,22 @@ def test_eval_and_publish_notebook_guards_report_and_documents_npz():
     joined = "\n".join("".join(c["source"]) for c in nb["cells"])
     assert "assert EVAL_REPORT.exists()" in joined
     assert "queries_f32" in joined and "corpus_f32" in joined and "calibration_f32" in joined
+
+
+@pytest.mark.parametrize(
+    "nb_name",
+    [
+        "01_train_stage1.ipynb",
+        "02_train_stage2_qat.ipynb",
+        "03_evaluate_and_publish.ipynb",
+    ],
+)
+def test_colab_notebooks_use_git_askpass_not_token_in_url(nb_name: str):
+    nb = json.loads((REPO_ROOT / "notebooks" / nb_name).read_text("utf-8"))
+    joined = "\n".join("".join(c["source"]) for c in nb["cells"])
+    assert "{GITHUB_TOKEN}@github.com" not in joined
+    assert "GIT_ASKPASS" in joined
+    assert "GIT_TERMINAL_PROMPT" in joined
+    assert "0o700" in joined
+    assert "finally:" in joined
+    assert "https://github.com/kunal0011/omni-embed.git" in joined

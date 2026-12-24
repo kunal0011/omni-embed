@@ -22,6 +22,7 @@ from PIL import Image
 
 from omni_embed.processing_omni_embed import (
     OmniEmbedProcessor,
+    _decode_video_frames_from_container,
     load_audio_waveform,
     load_video_frames,
 )
@@ -467,11 +468,7 @@ def _decode_raw_media(
                 try:
                     if not container.streams.video:
                         raise ValueError("No video stream found in video bytes.")
-                    frames = [
-                        frame.to_image().convert("RGB")
-                        for idx, frame in enumerate(container.decode(video=0))
-                        if idx < num_frames
-                    ]
+                    frames = _decode_video_frames_from_container(container, num_frames)
                 finally:
                     container.close()
                 if not frames:

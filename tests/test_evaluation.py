@@ -282,15 +282,21 @@ def test_cli_checkpoint_calibrate_and_release_gate_exit_codes(tmp_path):
     reloaded = OmniEmbedModel.from_pretrained(ckpt_dir)
     assert reloaded.config.int8_ranges is not None
 
+    # Use a noisy corpus so R@1 drops well below 0.97 with a valid base_image_text_r1=1.0.
+    c_noisy = q + 2.0 * rng.standard_normal((24, 1024)).astype(np.float32)
+    c_noisy /= np.linalg.norm(c_noisy, axis=-1, keepdims=True)
+    fail_npz_path = tmp_path / "fail_embeddings.npz"
+    np.savez(fail_npz_path, queries_f32=q, corpus_f32=c_noisy)
+
     out_fail = tmp_path / "fail.json"
     code_fail = main(
         [
             "--model-dir",
             str(ckpt_dir),
             "--embeddings-npz",
-            str(npz_path),
+            str(fail_npz_path),
             "--base-image-text-r1",
-            "1.05",
+            "1.0",
             "--device",
             "cpu",
             "--output",
@@ -406,5 +412,33 @@ def test_cli_detects_non_finite_embeddings_in_npz(tmp_path):
     assert report_q["has_nan"] is True
     assert report_q["release_gates"]["passed"] is False
     assert any("nan" in r.lower() for r in report_q["release_gates"]["reasons"])
+
+
+@pytest.mark.parametrize(
+    "bad_base_r1",
+    [float("nan"), float("inf"), float("-inf"), -0.1, 1.05, None],
+)
+def test_release_gates_reject_non_finite_or_out_of_range_base_r1(bad_base_r1):
+    report = {
+        "image_text": {
+            "1024_float32": {"R@1": 0.80, "R@5": 0.90},
+            "1024_binary": {"R@5": 0.80},
+            "1024_binary_rescore": {"R@5": 0.88},
+            "256_float32": {"R@5": 0.85},
+        },
+        "has_nan": False,
+        "roundtrip_ok": True,
+    }
+    passed, reasons = check_release_gates(report, base_image_text_r1=bad_base_r1)
+    assert not passed
+    assert any("base_image_text_r1" in r for r in reasons)
+
+    forced_passed, forced_reasons = check_release_gates(
+        report,
+        base_image_text_r1=bad_base_r1,
+        force_publish=True,
+    )
+    assert forced_passed
+    assert forced_reasons == reasons
 
 
