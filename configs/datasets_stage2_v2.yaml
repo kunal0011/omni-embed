@@ -1,0 +1,112 @@
+# Stage 2 v2 refinement dataset registry: higher image weight (0.45) to tighten
+# image-text anchor R@1 while preserving strong video, audio, and text alignment.
+
+modality_weights:
+  image: 0.45
+  video: 0.25
+  audio: 0.20
+  text: 0.10
+
+train:
+  image:
+    - name: coco_caption_2017
+      hf_id: lmms-lab/COCO-Caption2017
+      subset: null
+      split: val
+      media_col: image
+      text_col: answer
+      weight: 1.0
+      streaming: true
+    - name: cc3m_wds
+      hf_id: pixparse/cc3m-wds
+      subset: null
+      split: train
+      media_col: jpg
+      text_col: txt
+      weight: 2.0
+      streaming: true
+
+  video:
+    - name: webvid_part_0
+      hf_id: jxie/webvid_10m_part_0
+      subset: null
+      split: train
+      media_col: video
+      text_col: text
+      weight: 1.0
+      streaming: true
+    - name: webvid_part_1
+      hf_id: jxie/webvid_10m_part_1
+      subset: null
+      split: train
+      media_col: video
+      text_col: text
+      weight: 1.0
+      streaming: true
+
+  audio:
+    - name: audiocaps_train
+      hf_id: OpenSound/AudioCaps
+      subset: null
+      split: train
+      media_col: audio
+      text_col: caption
+      weight: 1.5
+      streaming: true
+    - name: clotho_train
+      hf_id: CLAPv2/Clotho
+      subset: null
+      split: train
+      media_col: audio
+      text_col: text
+      weight: 1.0
+      streaming: true
+
+  text:
+    - name: all_nli_pair
+      hf_id: sentence-transformers/all-nli
+      subset: pair
+      split: train
+      media_col: anchor
+      text_col: positive
+      weight: 1.0
+      streaming: true
+
+eval:
+  image:
+    - name: flickr30k_test
+      hf_id: lmms-lab/flickr30k
+      subset: null
+      split: test
+      media_col: image
+      text_col: caption
+      weight: 1.0
+      streaming: true
+
+  video:
+    - name: msrvtt_test
+      hf_id: mteb/MSR-VTT
+      subset: null
+      split: test
+      media_col: video
+      text_col: caption
+      weight: 1.0
+      streaming: true
+
+  audio:
+    - name: audiocaps_test
+      hf_id: OpenSound/AudioCaps
+      subset: null
+      split: test
+      media_col: audio
+      text_col: caption
+      weight: 1.0
+      streaming: true
+    - name: clotho_eval
+      hf_id: CLAPv2/Clotho
+      subset: null
+      split: test
+      media_col: audio
+      text_col: text
+      weight: 1.0
+      streaming: true

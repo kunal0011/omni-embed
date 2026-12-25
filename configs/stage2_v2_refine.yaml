@@ -1,0 +1,30 @@
+# Stage 2 v2 Refinement: +2,000 steps initialized from merged Stage 2 v1 final_model.
+# Higher image weight (0.45) + stronger anchor distillation (0.3) + sharper binary QAT
+# to close Flickr30k image-text R@1 gap while preserving 4-modality & binary retention.
+stage: 2
+max_steps: 2000
+lr: 3.0e-5
+warmup_steps: 100
+weight_decay: 0.01
+precision: bf16
+chunk_size: 64
+virtual_batch_size: 256
+video_batch_size: 128
+log_every_steps: 1
+binary_weight: 0.5
+ste_beta_start: 5.0
+ste_beta_end: 10.0
+distill_weight: 0.3
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.05
+max_grad_norm: 1.0
+checkpoint_dir: checkpoints/stage2_qat_v2
+save_every_steps: 250
+hf_checkpoint_repo: null
+init_checkpoint: null
+datasets_config: configs/datasets_stage2_v2.yaml
+use_tiny_test_backbones: false
+embed_dim: 1024
+num_video_frames: 8
+seed: 1337
