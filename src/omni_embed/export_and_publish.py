@@ -437,6 +437,7 @@ def publish_to_hub(
     benchmark_report: dict[str, Any] | None = None,
     base_image_text_r1: float | None = None,
     force_publish: bool = False,
+    clean_checkpoints: bool = False,
     commit_message: str = "Upload OmniEmbed model package",
 ) -> str:
     """Enforce release gates and upload a packaged directory to Hugging Face Hub."""
@@ -467,12 +468,15 @@ def publish_to_hub(
         private=private,
         exist_ok=True,
     )
-    api.upload_folder(
-        folder_path=str(pkg_dir),
-        repo_id=repo_id,
-        repo_type="model",
-        commit_message=commit_message,
-    )
+    upload_kwargs: dict[str, Any] = {
+        "folder_path": str(pkg_dir),
+        "repo_id": repo_id,
+        "repo_type": "model",
+        "commit_message": commit_message,
+    }
+    if clean_checkpoints:
+        upload_kwargs["delete_patterns"] = ["step_*"]
+    api.upload_folder(**upload_kwargs)
     return f"https://huggingface.co/{repo_id}"
 
 
@@ -543,6 +547,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Bypass failing release gates with warnings.",
     )
     parser.add_argument(
+        "--clean-checkpoints",
+        action="store_true",
+        help="Delete intermediate step_* checkpoint directories from the HF repo during upload.",
+    )
+    parser.add_argument(
         "--commit-message",
         type=str,
         default="Upload OmniEmbed model package",
@@ -604,6 +613,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             benchmark_report=benchmark_report or None,
             base_image_text_r1=args.base_image_text_r1,
             force_publish=args.force_publish,
+            clean_checkpoints=args.clean_checkpoints,
             commit_message=args.commit_message,
         )
         print(f"Published package to {url}")
