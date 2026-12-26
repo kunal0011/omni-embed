@@ -279,16 +279,44 @@ tags:
 
 # {repo_id}
 
-Unified four-modality (**text**, **image**, **video**, **audio**) 1024-dimensional embedding model
-with **Matryoshka** truncation (`1024`, `512`, `256`, `128`) and **float32 / int8 / binary**
-quantization support.
+Unified four-modality (**text**, **image**, **video**, **audio**) 1024-dimensional embedding model (~420M parameters) with **Matryoshka Representation Learning** (`1024`, `512`, `256`, `128`) and **float32 / int8 / 1-bit binary** quantization support.
 
-- **Vision/Text backbone**: `google/siglip2-base-patch16-224` (with Stage 1 frozen anchor & Stage 2 LoRA + Binary QAT)
-- **Audio backbone**: `laion/clap-htsat-unfused`
-- **Video adapter**: Zero-gated Temporal Transformer over sampled frame features (optional late audio fusion)
-- **ONNX Runtime artifacts**: `onnx/text_encoder.onnx`, `onnx/image_encoder.onnx`, `onnx/video_encoder.onnx`, `onnx/audio_encoder.onnx`
+- **Training & evaluation code:** [github.com/kunal0011/omni-embed](https://github.com/kunal0011/omni-embed)
+- **ONNX Runtime artifacts:** `onnx/text_encoder.onnx`, `onnx/image_encoder.onnx`, `onnx/video_encoder.onnx`, `onnx/audio_encoder.onnx` (all verified `< 1e-4` numerical parity with PyTorch)
+
+## Architecture
+
+OmniEmbed uses a **Language-Anchored Multi-Tower** architecture that maps text, images, videos, and audio into a single L2-normalized 1024-dimensional Matryoshka space:
+
+| Component | Details |
+|---|---|
+| **Text & Image Backbone** | `google/siglip2-base-patch16-224` (768-dim text & ViT-B/16 vision encoders) |
+| **Audio Backbone** | `laion/clap-htsat-unfused` (768-dim HTSAT audio encoder, 48 kHz mono, up to 10s) |
+| **Video Encoder** | Shared SigLIP 2 vision encoder over `T = 8` uniformly sampled frames + 2-layer zero-gated `TemporalVideoAdapter` (optional late audio fusion via `fuse_audio=True`, `audio_weight=0.3`) |
+| **Projection Heads** | 2-layer GELU + LayerNorm MLP with linear skip connection (`768 → 1024`) per modality |
+| **Matryoshka Dimensions** | `1024`, `512`, `256`, `128` (slice-and-renormalize) |
+| **Quantization** | `float32`, calibrated per-dimension affine `int8` (`[p0.5, p99.5]` stored in `config.json`), and 1-bit packed `binary` (`np.packbits`, trained with Binary QAT STE) |
+| **Total Parameters** | ~420M (~1.7 GB in `safetensors`) |
+
+### Vector Storage Footprint
+
+| Dimension | `float32` | `int8` (4× smaller) | `binary` (32× smaller) |
+|---|---:|---:|---:|
+| `1024` | 4,096 B | 1,024 B | **128 B** |
+| `512` | 2,048 B | 512 B | **64 B** |
+| `256` | 1,024 B | 256 B | **32 B** |
+| `128` | 512 B | 128 B | **16 B** |
+
+## Training Overview
+
+Trained with a two-stage curriculum using GradCache (`virtual_batch_size = 256`, `video_batch_size = 128`, `bf16`) and FP32-protected Matryoshka SigLIP sigmoid contrastive loss:
+
+1. **Stage 1 — Modality Alignment (3,000 steps):** SigLIP 2 text and vision backbones frozen; projection heads, `TemporalVideoAdapter`, and CLAP audio encoder trained across image, video, audio, and text pairs.
+2. **Stage 2 — Joint LoRA + Binary QAT + Anchor Distillation (1,500 steps):** LoRA (`r = 16, alpha = 32`) on SigLIP 2 text/vision encoders, full fine-tuning on CLAP + projection heads + temporal adapter, annealed `tanh(β·x)` → hard 1-bit `sign(x)` STE binary loss (`binary_weight = 0.5`), and text anchor distillation (`distill_weight = 0.2`) against the frozen Stage 1 text anchor. LoRA adapters are merged into the final released weights.
 
 ## Benchmark Results
+
+> **Evaluation protocol:** Measured on `N = 500` held-out test pairs per dataset (`1:1` text-to-media retrieval with conservative tie-breaking). For reference, raw single-modality `google/siglip2-base-patch16-224` achieves **R@1 = `0.8700`** on the exact same 500 Flickr30k pairs.
 
 {benchmark_section}
 
@@ -351,6 +379,11 @@ out = sess.run(
     }},
 )[0]
 ```
+
+## Intended Use & Limitations
+
+- **Intended use:** Cross-modal semantic search, retrieval-augmented generation (RAG), media deduplication, and low-footprint vector indexing (`int8` / 1-bit `binary` with optional `float32` rescoring) across text, images, short video clips, and audio.
+- **Limitations:** Trained primarily on English captions and a compute-budgeted 4,500-step schedule; absolute top-1 accuracy on single-modality benchmarks is below dedicated single-modality models (e.g., raw SigLIP 2 on image–text or standalone CLAP on audio–text) and large 7B+ VLM embedders. Video encoding uniformly samples 8 frames by default (`224 × 224`) and audio clips are truncated/padded to 10 seconds at 48 kHz.
 
 ## License
 
